@@ -1,0 +1,11 @@
+[[printers]]
+id = "left-bed"
+name = "Left Bambu"
+host = "192.168.1.123"
+access_code = "DUMMY_LEFT_ACCESS_CODE"
+
+[[printers]]
+id = "right-bed"
+name = "Right Bambu"
+host = "192.168.1.124"
+access_code = "DUMMY_RIGHT_ACCESS_CODE"

@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="slime-cal-session" content="__LOCAL_SESSION_VALUE__">
+  <title data-i18n="app.title">SlimeNRF 热床校准</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace" data-i18n="skip.workspace">跳到校准工作区</a>
+  <header class="app-header">
+    <div class="brand-block">
+      <span class="thermal-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div>
+        <h1>SlimeNRF</h1>
+        <p data-i18n="brand.subtitle">热床温度校准</p>
+      </div>
+    </div>
+    <div class="header-status">
+      <button id="language-toggle" class="language-toggle" type="button" aria-label="切换为英文" title="切换为英文">EN</button>
+      <span id="header-status" class="status-chip" data-tone="idle"><i></i><span data-i18n="status.ready">准备就绪</span></span>
+      <span id="elapsed" class="elapsed" aria-label="任务耗时" data-i18n-aria-label="elapsed.label">00:00</span>
+    </div>
+  </header>
+
+  <div class="app-layout">
+    <aside class="setup-rail" aria-labelledby="device-heading">
+      <section class="rail-section device-section">
+        <div class="section-title-row">
+          <div>
+            <p class="section-kicker" data-i18n="device.kicker">设备</p>
+            <h2 id="device-heading" data-i18n="device.printer">打印机</h2>
+          </div>
+          <div class="icon-actions">
+            <button id="refresh-printers" class="icon-button" type="button" aria-label="刷新设备" title="刷新设备" data-i18n-aria-label="device.refresh" data-i18n-title="device.refresh">
+              <svg aria-hidden="true"><use href="/static/icons.svg#refresh-cw"></use></svg>
+            </button>
+            <button id="new-printer" class="icon-button" type="button" aria-label="新增打印机" title="新增打印机" data-i18n-aria-label="device.add" data-i18n-title="device.add">
+              <svg aria-hidden="true"><use href="/static/icons.svg#plus"></use></svg>
+            </button>
+          </div>
+        </div>
+
+        <label class="field">
+          <span data-i18n="device.current">当前设备</span>
+          <select id="printer-select" autocomplete="off">
+            <option value="" data-i18n="device.unconfigured">未配置</option>
+          </select>
+        </label>
+
+        <form id="printer-form" novalidate>
+          <input id="existing-selector" type="hidden">
+          <div class="field-grid">
+            <label class="field">
+              <span data-i18n="device.name">名称</span>
+              <input id="printer-name" name="name" type="text" maxlength="80" required autocomplete="off">
+            </label>
+            <label class="field">
+              <span data-i18n="device.id">ID</span>
+              <input id="printer-id" name="id" type="text" maxlength="80" autocomplete="off">
+            </label>
+          </div>
+          <label class="field">
+            <span data-i18n="device.host">IP 地址</span>
+            <input id="printer-host" name="host" type="text" inputmode="decimal" placeholder="自动发现" autocomplete="off" data-i18n-placeholder="device.autoDiscover">
+          </label>
+          <label class="field">
+            <span data-i18n="device.accessCode">LAN 访问码</span>
+            <span class="input-with-action">
+              <input id="printer-access-code" name="access-code" type="password" maxlength="64" autocomplete="new-password">
+              <button id="toggle-access-code" class="input-icon-button" type="button" aria-label="显示访问码" title="显示访问码" data-i18n-aria-label="device.showAccessCode" data-i18n-title="device.showAccessCode">
+                <svg aria-hidden="true"><use href="/static/icons.svg#eye"></use></svg>
+              </button>
+            </span>
+          </label>
+          <details class="details-block">
+            <summary><span data-i18n="device.connection">连接设置</span><svg aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg></summary>
+            <div class="details-content">
+              <label class="field">
+                <span data-i18n="device.mqttPort">MQTT 端口</span>
+                <input id="printer-port" name="port" type="number" min="1" max="65535" value="8883">
+              </label>
+              <label class="check-field">
+                <input id="verify-tls" name="verify-tls" type="checkbox">
+                <span data-i18n="device.verifyCa">验证公共 CA 证书</span>
+              </label>
+              <label class="field">
+                <span data-i18n="device.fingerprint">证书指纹</span>
+                <input id="tls-fingerprint" name="tls-fingerprint" type="text" autocomplete="off">
+              </label>
+            </div>
+          </details>
+          <div id="printer-form-error" class="field-error" role="alert"></div>
+          <div class="form-actions">
+            <button id="save-printer" class="button primary-button" type="submit">
+              <svg aria-hidden="true"><use href="/static/icons.svg#save"></use></svg><span data-i18n="device.save">保存设备</span>
+            </button>
+            <button id="delete-printer" class="button danger-button" type="button" disabled>
+              <svg aria-hidden="true"><use href="/static/icons.svg#trash-2"></use></svg><span data-i18n="device.delete">删除</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section class="rail-section checks-section" aria-labelledby="checks-heading">
+        <p class="section-kicker" data-i18n="checks.kicker">检测</p>
+        <h2 id="checks-heading" data-i18n="checks.status">设备状态</h2>
+        <div class="check-actions">
+          <button id="test-printer" class="button secondary-button" type="button">
+            <svg aria-hidden="true"><use href="/static/icons.svg#plug-zap"></use></svg><span data-i18n="checks.printer">检测打印机</span>
+          </button>
+          <button id="test-receiver" class="button secondary-button" type="button">
+            <svg aria-hidden="true"><use href="/static/icons.svg#radio"></use></svg><span data-i18n="checks.trackers">读取追踪器</span>
+          </button>
+        </div>
+      </section>
+      <p id="config-path" class="config-path" title="配置文件" data-i18n-title="config.title"></p>
+    </aside>
+
+    <main id="workspace" class="workspace" tabindex="-1">
+      <section class="run-overview" aria-labelledby="run-heading">
+        <div class="run-heading-row">
+          <div>
+            <p class="section-kicker" data-i18n="task.kicker">当前任务</p>
+            <h2 id="run-heading" data-i18n="task.control">校准控制</h2>
+          </div>
+          <span id="run-state" class="status-chip" data-tone="idle"><i></i><span data-i18n="run.idle">空闲</span></span>
+        </div>
+        <div class="stage-readout">
+          <div>
+            <span class="readout-label" data-i18n="task.stage">阶段</span>
+            <strong id="stage-value" data-i18n="task.waiting">待启动</strong>
+          </div>
+          <span id="run-message" class="run-message" aria-live="polite" data-i18n="status.ready">准备就绪</span>
+        </div>
+        <div id="progress-track" class="progress-track" role="progressbar" aria-label="校准进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria-label="task.progress">
+          <span id="progress-fill"></span>
+        </div>
+      </section>
+
+      <section class="calibration-settings" aria-labelledby="calibration-heading">
+        <div class="section-title-row workspace-title-row">
+          <div>
+            <p class="section-kicker" data-i18n="settings.kicker">参数</p>
+            <h2 id="calibration-heading" data-i18n="settings.range">温度范围</h2>
+          </div>
+          <label class="check-field dry-run-field">
+            <input id="dry-run" type="checkbox">
+            <span data-i18n="settings.simulation">模拟运行</span>
+          </label>
+        </div>
+        <form id="calibration-form" novalidate>
+          <div class="calibration-grid">
+            <label class="field metric-field">
+              <span data-i18n="settings.start">起始温度</span>
+              <span class="number-unit"><input id="start-temp" type="number" min="5" max="120" required><b>°C</b></span>
+            </label>
+            <label class="field metric-field">
+              <span data-i18n="settings.end">结束温度</span>
+              <span class="number-unit"><input id="end-temp" type="number" min="5" max="120" required aria-describedby="end-temp-error"><b>°C</b></span>
+              <span id="end-temp-error" class="field-error input-error" aria-live="polite"></span>
+            </label>
+            <label class="field metric-field">
+              <span data-i18n="settings.hold">保温时间</span>
+              <span class="number-unit"><input id="hold-seconds" type="number" min="0" max="3600" required><b data-i18n="settings.seconds">秒</b></span>
+            </label>
+            <label class="field">
+              <span data-i18n="settings.trackerIds">追踪器 ID</span>
+              <input id="tracker-ids" type="text" value="all" autocomplete="off">
+            </label>
+            <label class="field csv-field">
+              <span data-i18n="settings.csv">CSV 输出</span>
+              <input id="csv-path" type="text" value="temp_cal.csv" autocomplete="off">
+            </label>
+          </div>
+
+          <details class="details-block advanced-calibration">
+            <summary><span data-i18n="settings.advanced">高级校准参数</span><svg aria-hidden="true"><use href="/static/icons.svg#chevron-down"></use></svg></summary>
+            <div class="advanced-grid details-content">
+              <label class="field"><span data-i18n="settings.tolerance">温差容限</span><span class="number-unit"><input id="tolerance-c" type="number" min="0" max="10" step="0.1"><b>°C</b></span></label>
+              <label class="field"><span data-i18n="settings.discovery">发现时间</span><span class="number-unit"><input id="discover-seconds" type="number" min="0.5" max="60" step="0.5"><b data-i18n="settings.seconds">秒</b></span></label>
+              <label class="field"><span data-i18n="settings.finalTracker">最终追踪器温度</span><span class="number-unit"><input id="final-tracker-min-c" type="number" min="0" max="120" step="0.1"><b>°C</b></span></label>
+              <label class="field"><span data-i18n="settings.finalHold">最终保温时间</span><span class="number-unit"><input id="final-hold-seconds" type="number" min="0" max="3600"><b data-i18n="settings.seconds">秒</b></span></label>
+              <label class="field"><span data-i18n="settings.receiverSerial">接收器串口</span><input id="receiver-serial-port" type="text" autocomplete="off"></label>
+              <div class="toggle-column">
+                <label class="check-field"><input id="adaptive-bed" type="checkbox"><span data-i18n="settings.adaptive">自适应热床升温</span></label>
+                <label class="check-field"><input id="final-tcal-auto-off" type="checkbox"><span data-i18n="settings.finalTcal">完成后停止 T-Cal</span></label>
+              </div>
+            </div>
+          </details>
+          <div id="calibration-form-error" class="field-error" role="alert"></div>
+          <div class="run-actions">
+            <button id="start-calibration" class="button primary-button start-button" type="submit">
+              <svg aria-hidden="true"><use href="/static/icons.svg#play"></use></svg><span data-i18n="actions.start">开始校准</span>
+            </button>
+            <button id="stop-run" class="button danger-button stop-button" type="button" disabled>
+              <svg aria-hidden="true"><use href="/static/icons.svg#square"></use></svg><span data-i18n="actions.stop">停止并关闭热床</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section class="log-section" aria-labelledby="log-heading">
+        <div class="log-toolbar">
+          <div>
+            <p class="section-kicker" data-i18n="log.kicker">实时输出</p>
+            <h2 id="log-heading" data-i18n="log.title">运行日志</h2>
+          </div>
+          <div class="icon-actions">
+            <button id="copy-log" class="icon-button inverse-icon-button" type="button" aria-label="复制日志" title="复制日志" data-i18n-aria-label="log.copy" data-i18n-title="log.copy">
+              <svg aria-hidden="true"><use href="/static/icons.svg#copy"></use></svg>
+            </button>
+            <button id="clear-log" class="icon-button inverse-icon-button" type="button" aria-label="清空日志显示" title="清空日志显示" data-i18n-aria-label="log.clear" data-i18n-title="log.clear">
+              <svg aria-hidden="true"><use href="/static/icons.svg#eraser"></use></svg>
+            </button>
+          </div>
+        </div>
+        <pre id="run-log" role="log" aria-live="polite" aria-relevant="additions text" tabindex="0" data-i18n="log.waiting">等待任务</pre>
+      </section>
+    </main>
+  </div>
+
+  <div id="notification" class="notification" role="status" aria-live="polite" hidden>
+    <svg aria-hidden="true"><use href="/static/icons.svg#check"></use></svg>
+    <span></span>
+    <button type="button" aria-label="关闭通知" data-i18n-aria-label="notification.close">×</button>
+  </div>
+</body>
+</html>
