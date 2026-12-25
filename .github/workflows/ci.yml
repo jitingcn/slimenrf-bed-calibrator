@@ -3,33 +3,65 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   NSH_VERSION: v0.11.0
+  CARGO_FORK_VERSION: 0.103.0-3
+  CARGO_FORK_AUTO_UPDATE: "0"
+  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RUNNER_DEBUG: "0"
+  CARGO_PROFILE_RUNNER_LTO: thin
+  CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
 
 jobs:
-  quality:
-    runs-on: ubuntu-latest
+  linux:
+    name: Linux (Test & Package)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            libgtk-4-dev \
+            libudev-dev \
+            libvulkan-dev \
+            pkg-config
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux GTK 4 development dependencies
+      - name: Install huacnlee/cargo
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libgtk-4-dev libudev-dev pkg-config
+          curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "${{ env.CARGO_FORK_VERSION }}" --no-guard
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          echo "$cargo_home/bin" >> "$GITHUB_PATH"
+          "$cargo_home/bin/cargo" --version
+          mkdir -p "$cargo_home"
+          cat > "$cargo_home/config.toml" <<'EOF'
+          [build.gc]
+          enabled = false
+          EOF
 
       - name: Install pinned NSH CLI (Linux x86_64)
         run: |
@@ -45,78 +77,136 @@ jobs:
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           "$HOME/.nsh/bin/nsh" --version
 
-      - name: Rust formatting check
+      - name: Restore Cargo registry cache
+        uses: actions/cache/restore@v4
+        id: cargo-registry-cache
+        with:
+          key: cargo-registry-linux-${{ hashFiles('Cargo.lock', 'ext/bedcal-native/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-linux-
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+
+      - name: Restore Cargo target cache
+        uses: actions/cache/restore@v4
+        id: cargo-target-cache
+        with:
+          key: huacnlee-cargo-target-linux-v1-${{ env.NSH_VERSION }}-${{ env.CARGO_FORK_VERSION }}-${{ hashFiles('Cargo.lock', 'ext/bedcal-native/Cargo.lock') }}
+          restore-keys: |
+            huacnlee-cargo-target-linux-v1-${{ env.NSH_VERSION }}-${{ env.CARGO_FORK_VERSION }}-
+          path: ~/.cargo/targets
+
+      - name: Test & lint stage
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path ext/bedcal-native/Cargo.toml -- --check
-
-      - name: Rust clippy (workspace)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust tests (workspace)
-        run: cargo test --workspace
-
-      - name: Rust clippy (bedcal-native)
-        run: cargo clippy --manifest-path ext/bedcal-native/Cargo.toml --all-targets -- -D warnings
-
-      - name: NSH type check and bundle build
-        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo clippy --manifest-path ext/bedcal-native/Cargo.toml --all-targets -- -D warnings
           nsh check
           nsh build
-
-      - name: NSH headless UI tests
-        run: |
           TMP_CFG=$(mktemp -u /tmp/bedcal-ci-test-XXXXXX.toml)
           SLIME_BED_CAL_CONFIG="$TMP_CFG" nsh test App.test.tsx
           rm -f "$TMP_CFG"
 
-  packages:
-    needs: quality
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            nsh-target: linux
-            artifact-name: slimenrf-bed-calibrator-linux-x86_64
-          - os: windows-latest
-            nsh-target: windows
-            artifact-name: slimenrf-bed-calibrator-windows-x86_64
-    runs-on: ${{ matrix.os }}
+      - name: Build & package stage (Linux)
+        run: |
+          nsh package --target web -o web-dist
+          cargo build --release -p bedcal-server --features embed-web
+          nsh package --target linux -o desktop-out
+
+          target_dir=$(cargo metadata --no-deps --format-version 1 | python3 -c "import sys,json; print(json.load(sys.stdin)['target_directory'])")
+          server_bin="$target_dir/release/slime-bed-cal"
+          if [ ! -x "$server_bin" ]; then
+            server_bin="target/release/slime-bed-cal"
+          fi
+          test -x "$server_bin"
+
+          out="dist/slimenrf-bed-calibrator-linux-x86_64"
+          mkdir -p "$out" release-assets
+          cp -a "desktop-out/SlimeNRF Bed Calibrator" "$out/"
+          cp "$server_bin" "$out/slime-bed-cal"
+          chmod +x "$out/slime-bed-cal"
+
+          "$out/slime-bed-cal" --help > /dev/null
+          TMP_CFG=$(mktemp -u /tmp/bedcal-smoke-XXXXXX.toml)
+          "$out/slime-bed-cal" --config "$TMP_CFG" calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
+          rm -f "$TMP_CFG"
+
+          cp LICENSE README.md README_zh.md slime-bed-cal.example.toml "$out/"
+          tar -C dist -czf "release-assets/slimenrf-bed-calibrator-linux-x86_64.tar.gz" slimenrf-bed-calibrator-linux-x86_64
+          tar -tzf "release-assets/slimenrf-bed-calibrator-linux-x86_64.tar.gz" | head -n 40
+
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: slimenrf-bed-calibrator-linux-x86_64
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Report Cargo targets size
+        if: ${{ !cancelled() }}
+        run: |
+          du -sh ~/.cargo/targets/* 2>/dev/null || true
+          du -sh ~/.cargo/targets 2>/dev/null || true
+
+      - name: Save Cargo registry cache
+        uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-registry-cache.outputs.cache-primary-key != '' && steps.cargo-registry-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          key: ${{ steps.cargo-registry-cache.outputs.cache-primary-key }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+
+      - name: Save Cargo target cache
+        uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-target-cache.outputs.cache-primary-key != '' && steps.cargo-target-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          key: ${{ steps.cargo-target-cache.outputs.cache-primary-key }}
+          path: ~/.cargo/targets
+
+  windows:
+    name: Windows (Test & Package)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux GTK 4 development dependencies
-        if: runner.os == 'Linux'
+      - name: Install huacnlee/cargo
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libgtk-4-dev libudev-dev pkg-config
+          & ([scriptblock]::Create((irm https://huacnlee.github.io/cargo/install.ps1))) -Version '${{ env.CARGO_FORK_VERSION }}'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $cargoBin = Join-Path $cargoHome 'bin'
+          $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $cargoBin 'cargo.exe') --version
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          @"
+          [build.gc]
+          enabled = false
+          "@ | Set-Content -Path (Join-Path $cargoHome 'config.toml') -Encoding utf8
 
-      - name: Install pinned NSH CLI (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          work=$(mktemp -d)
-          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz" -o "$work/nsh-linux-x86_64.tar.gz"
-          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz.sha256" -o "$work/nsh-linux-x86_64.tar.gz.sha256"
-          (cd "$work" && sha256sum -c nsh-linux-x86_64.tar.gz.sha256)
-          tar -xzf "$work/nsh-linux-x86_64.tar.gz" -C "$work"
-          test -x "$work/nsh/bin/nsh"
-          rm -rf "$HOME/.nsh"
-          mv "$work/nsh" "$HOME/.nsh"
-          rm -rf "$work"
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-          "$HOME/.nsh/bin/nsh" --version
-
-      - name: Install pinned NSH CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Install pinned NSH CLI (Windows x86_64)
         run: |
           $work = Join-Path $env:RUNNER_TEMP "nsh-install"
           New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -134,58 +224,162 @@ jobs:
           $nshBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $nshExe --version
 
-      - name: Package Web UI bundle
-        run: nsh package --target web -o web-dist
+      - name: Restore Cargo registry cache
+        uses: actions/cache/restore@v4
+        id: cargo-registry-cache
+        with:
+          key: cargo-registry-windows-${{ hashFiles('Cargo.lock', 'ext/bedcal-native/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-windows-
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
 
-      - name: Build self-contained CLI and Web server
-        run: cargo build --release -p bedcal-server --features embed-web
+      - name: Restore Cargo target cache
+        uses: actions/cache/restore@v4
+        id: cargo-target-cache
+        with:
+          key: huacnlee-cargo-target-windows-v1-${{ env.NSH_VERSION }}-${{ env.CARGO_FORK_VERSION }}-${{ hashFiles('Cargo.lock', 'ext/bedcal-native/Cargo.lock') }}
+          restore-keys: |
+            huacnlee-cargo-target-windows-v1-${{ env.NSH_VERSION }}-${{ env.CARGO_FORK_VERSION }}-
+          path: D:\cargo-targets
 
-      - name: Package native desktop app
-        run: nsh package --target ${{ matrix.nsh-target }} -o desktop-out
-
-      - name: Smoke-test CLI and build release archive (Linux)
-        if: runner.os == 'Linux'
+      - name: Link Cargo targets to D drive
         run: |
-          out="dist/${{ matrix.artifact-name }}"
-          mkdir -p "$out" release-assets
-          cp -a "desktop-out/SlimeNRF Bed Calibrator" "$out/"
-          cp target/release/slime-bed-cal "$out/"
-          "$out/slime-bed-cal" --help > /dev/null
-          TMP_CFG=$(mktemp -u /tmp/bedcal-smoke-XXXXXX.toml)
-          "$out/slime-bed-cal" --config "$TMP_CFG" calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
-          rm -f "$TMP_CFG"
-          cp LICENSE README.md README_zh.md slime-bed-cal.example.toml "$out/"
-          tar -C dist -czf "release-assets/${{ matrix.artifact-name }}.tar.gz" "${{ matrix.artifact-name }}"
-          tar -tzf "release-assets/${{ matrix.artifact-name }}.tar.gz" | head -n 40
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $linkPath = Join-Path $cargoHome 'targets'
+          New-Item -ItemType Directory -Force -Path 'D:\cargo-targets', $cargoHome | Out-Null
+          if (Test-Path -LiteralPath $linkPath) {
+            Remove-Item -LiteralPath $linkPath -Recurse -Force
+          }
+          New-Item -ItemType Junction -Path $linkPath -Target 'D:\cargo-targets' | Out-Null
+          Get-PSDrive C, D | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free / 1GB, 1)}}
 
-      - name: Smoke-test CLI and build release archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Test & lint stage
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
-          $out = "dist/${{ matrix.artifact-name }}"
+          $ErrorActionPreference = 'Stop'
+          cargo.exe clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo.exe test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nsh.exe check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nsh.exe build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tmpCfg = Join-Path $env:RUNNER_TEMP "bedcal-ci-test.toml"
+          $env:SLIME_BED_CAL_CONFIG = $tmpCfg
+          try {
+            nsh.exe test App.test.tsx
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmpCfg
+          }
+
+      - name: Build & package stage (Windows)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nsh.exe package --target web -o web-dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo.exe build --release -p bedcal-server --features embed-web
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nsh.exe package --target windows -o desktop-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $meta = cargo.exe metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $serverBin = Join-Path $meta.target_directory "release\slime-bed-cal.exe"
+          if (-not (Test-Path -LiteralPath $serverBin -PathType Leaf)) {
+            $serverBin = "target\release\slime-bed-cal.exe"
+          }
+          if (-not (Test-Path -LiteralPath $serverBin -PathType Leaf)) {
+            throw "Missing built binary at $serverBin"
+          }
+
+          $out = "dist\slimenrf-bed-calibrator-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $out, "release-assets" | Out-Null
           Copy-Item -Recurse -Force "desktop-out\SlimeNRF Bed Calibrator" $out
-          Copy-Item "target/release/slime-bed-cal.exe" $out
-          & "$out/slime-bed-cal.exe" --help | Out-Null
+          Copy-Item -LiteralPath $serverBin -Destination (Join-Path $out "slime-bed-cal.exe") -Force
+
+          & "$out\slime-bed-cal.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tmpCfg = Join-Path $env:RUNNER_TEMP "bedcal-smoke.toml"
-          & "$out/slime-bed-cal.exe" --config $tmpCfg calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
+          & "$out\slime-bed-cal.exe" --config $tmpCfg calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Force -ErrorAction SilentlyContinue $tmpCfg
+
           Copy-Item LICENSE, README.md, README_zh.md, slime-bed-cal.example.toml $out
-          Compress-Archive -Path $out -DestinationPath "release-assets/${{ matrix.artifact-name }}.zip" -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = Join-Path (Resolve-Path "release-assets").Path "slimenrf-bed-calibrator-windows-x86_64.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path -LiteralPath $out).Path,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
           Get-ChildItem -Path $out
 
-      - name: Upload platform release archive
+      - name: Upload Windows release archive
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact-name }}
+          name: slimenrf-bed-calibrator-windows-x86_64
           path: release-assets/
           if-no-files-found: error
           retention-days: 14
 
+      - name: Prune and report Cargo targets size
+        if: ${{ !cancelled() }}
+        run: |
+          $targets = 'D:\cargo-targets'
+          if (Test-Path $targets) {
+            Get-ChildItem $targets -Directory -Filter 'slimenrf-bed-calibrator-*' | Remove-Item -Recurse -Force
+            $dirSize = {
+              param([string]$p)
+              if (-not (Test-Path $p)) { return 0 }
+              $sum = (Get-ChildItem $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+              if ($null -eq $sum) { 0 } else { [int64]$sum }
+            }
+            $limitBytes = [int64](16 * 1GB)
+            foreach ($trimRel in @('shared-deps\describe', 'shared-deps\release')) {
+              if ((& $dirSize $targets) -gt $limitBytes) {
+                $trimPath = Join-Path $targets $trimRel
+                if (Test-Path $trimPath) {
+                  Write-Host "Pruning $trimPath to keep cache compact..."
+                  Remove-Item -LiteralPath $trimPath -Recurse -Force
+                }
+              }
+            }
+            Get-ChildItem $targets -Directory | ForEach-Object {
+              "{0:N2} GiB`t{1}" -f ((& $dirSize $_.FullName) / 1GB), $_.Name
+            }
+            "{0:N2} GiB`tTOTAL" -f ((& $dirSize $targets) / 1GB)
+          }
+
+      - name: Save Cargo registry cache
+        uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-registry-cache.outputs.cache-primary-key != '' && steps.cargo-registry-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          key: ${{ steps.cargo-registry-cache.outputs.cache-primary-key }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+
+      - name: Save Cargo target cache
+        uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-target-cache.outputs.cache-primary-key != '' && steps.cargo-target-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          key: ${{ steps.cargo-target-cache.outputs.cache-primary-key }}
+          path: D:\cargo-targets
+
   release:
-    needs: packages
+    needs: [linux, windows]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
