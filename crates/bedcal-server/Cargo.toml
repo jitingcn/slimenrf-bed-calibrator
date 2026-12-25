@@ -1,0 +1,38 @@
+[package]
+name = "bedcal-server"
+description = "Loopback web UI host and CLI runner for SlimeNRF Bed Calibrator."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+embed-web = ["dep:rust-embed"]
+
+[[bin]]
+name = "slime-bed-cal"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws", "json"] }
+bedcal-core = { path = "../bedcal-core" }
+clap = { version = "4", features = ["derive", "env"] }
+mime_guess = "2"
+rand = "0.8"
+rust-embed = { version = "8", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"
+

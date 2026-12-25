@@ -1,0 +1,37 @@
+{
+  "name": "SlimeNRF Bed Calibrator",
+  "id": "dev.slimevr.slimenrf-bed-calibrator",
+  "version": "0.2.0",
+  "build": 1,
+  "features": [
+    "websocket"
+  ],
+  "singleInstance": true,
+  "appearance": "system",
+  "theme": "theme.json",
+  "window": {
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    },
+    "defaultSize": {
+      "width": 1220,
+      "height": 820
+    },
+    "minSize": {
+      "width": 880,
+      "height": 620
+    },
+    "restoreBounds": true
+  },
+  "dependencies": {
+    "bedcal-native": {
+      "path": "ext/bedcal-native",
+      "targets": [
+        "linux",
+        "windows",
+        "macos"
+      ]
+    }
+  }
+}

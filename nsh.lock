@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "bedcal-native",
+      "version": "0.2.0",
+      "path": "ext/bedcal-native",
+      "module": "bedcal-native"
+    }
+  ]
+}

@@ -2,94 +2,85 @@
 
 # SlimeNRF Bed Calibrator
 
-Experimental companion tool for
-[SlimeVR-Tracker-nRF](https://github.com/jitingcn/SlimeVR-Tracker-nRF). It uses
-a Bambu Lab printer heat bed as a controlled temperature source while reading
-tracker temperatures through a compatible
+Experimental companion workbench for
+[SlimeVR-Tracker-nRF](https://github.com/jitingcn/SlimeVR-Tracker-nRF). It drives
+a Bambu Lab printer heat bed as a controlled thermal source while reading live
+tracker temperatures from a
 [SlimeVR-Tracker-nRF-Receiver](https://github.com/jitingcn/SlimeVR-Tracker-nRF-Receiver).
+
+Built with a shared Rust core (`bedcal-core`), a Native Shell (`nsh` 0.11.0)
+desktop and web interface, and a loopback HTTP/WebSocket + CLI server
+(`slime-bed-cal`). Supports Native Desktop on Windows and Linux, Loopback Web UI
+in any local browser, and CLI operation.
 
 ## Experimental Status
 
-This project is an experiment. The calibration method's accuracy,
-repeatability, and practical usefulness have not yet been established. Do not
-rely on it as a production calibration system.
+This project is experimental. Calibration accuracy, repeatability, and practical
+benefit have not been proven across all hardware combinations. Do not rely on it
+as a production calibration system.
 
-Printer, tracker, and receiver firmware updates may change the interfaces this
-tool depends on. Compatibility has not been systematically validated across
-Bambu Lab printer models, printer firmware versions, operating systems, or
-SlimeNRF firmware revisions.
+Printer, tracker, and receiver firmware updates can alter the interfaces this
+tool uses. Verify behavior on your exact models and firmware revisions.
 
 ## Safety
 
-This tool can command a real printer heat bed. Never leave the printer
-unattended while it is running, keep the printer's own thermal protections
-enabled, and verify on the printer that the bed target returns to 0 °C after
-every run. A process crash, power interruption, USB failure, or network loss can
-prevent software cleanup from reaching the printer.
+This tool commands a real printer heat bed. Keep the printer attended throughout
+every run, keep the printer's built-in thermal protections enabled, and confirm
+directly on the printer screen that the bed target returns to 0 °C after every
+run. Crashes, power loss, USB disconnects, or network drops can prevent software
+cleanup from reaching the printer.
 
-Use GUI **Simulation** or CLI `--dry-run` before operating hardware. The
-project is not affiliated with or endorsed by Bambu Lab or the SlimeVR project.
+Test your workflow with GUI **Simulation** (40x local physics model, zero real
+heat commands) or CLI `--dry-run` before heating real hardware. This project is
+not affiliated with or endorsed by Bambu Lab or SlimeVR.
 
-## What It Does
+## Thermal Control & Hold Timing
 
-- Reads tracker temperatures from the SlimeNRF receiver HID report stream.
-- Controls the printer bed over LAN MQTT by sending Bambu `gcode_line` payloads.
-- Records calibration samples to CSV.
-- Runs an optional final T-Cal stage and sends `send all tcal auto off` to the
-  receiver console only when the receiver acknowledges it.
+- **Ambient-invariant heating rate:** A closed-loop cascade controller combines
+  feedforward, sliding-window OLS rate estimation (`dT/dt` over a 75 s window),
+  and an adaptive ambient-loss observer (`d_hat` in `[-8, +25] °C`) with
+  anti-windup across heating lag, passive cooling lag, and bed safety caps. It
+  tracks the configured tracker heating rate (default `0.5 °C/min`, well below
+  SlimeNRF's `2.4 °C/min` firmware discard gate) across cold, nominal, and warm
+  rooms as well as mid-run drafts.
+- **Firmware-aligned temperature ceiling:** Default end temperature is `44.5 °C`
+  because SlimeNRF T-Cal defaults cover `[10, 45) °C` in `0.5 °C` bins and
+  discard samples `>= 45.0 °C`.
+- **Accurate hold timing:** A dedicated hold state machine separates mean
+  tracking from per-tracker bounds to tolerate real spatial gradients across a
+  heat bed, applies `0.5 °C` Schmitt hysteresis against HID quantization jitter,
+  pauses dwell counting during brief RF dropouts without discarding prior
+  verified soak seconds, and resets cleanly if cumulative dropouts exceed the
+  grace cap.
+- **Magnetic bed safety guard:** Detects negative indoor temperatures caused by
+  SlimeNRF magnetometer disturbance inversion on magnetic beds and stops heating
+  immediately, advising `send all mag off`.
+- **Guaranteed heat-off cleanup:** Stop, Ctrl-C, window close, errors, and
+  normal completion issue `M104 S0` and `M140 S0` (with bounded reconnect and
+  status verification) and report explicitly whether zero target was confirmed.
+  `--keep-heat` applies only to clean completion, never to stop or safety aborts.
 
-The normal calibration loop discovers the selected trackers, steps through the
-requested tracker-temperature targets, waits until every selected tracker is
-within tolerance for the configured hold time, and records each received sample.
-Adaptive mode raises the bed target gradually according to measured tracker
-temperature rise. The optional final stage waits for both the bed and trackers
-before asking the receiver to disable automatic T-Cal.
+## Platforms & Interfaces
 
-## Requirements and Compatibility
+| Surface | Entry | Notes |
+| --- | --- | --- |
+| **Windows Native Desktop** | Packaged NSH desktop app (`nsh package --target windows`) | Native Win32 UI + in-process Rust HID/CDC/MQTT via `bedcal-native`. |
+| **Linux Native Desktop** | Packaged NSH desktop app (`nsh package --target linux`) | Native GTK 4 UI + in-process Rust HID/CDC/MQTT via `bedcal-native`. |
+| **Loopback Web UI** | `slime-bed-cal web` | Serves the packaged NSH Web bundle strictly on `127.0.0.1` with DNS-rebinding Host checks, random session token auth on all reads/writes, strict CSP, and authenticated WebSocket streaming. |
+| **CLI** | `slime-bed-cal <command>` | `discover`, `printer-status`, `read-temp`, `calibrate`, `set-bed`, `ramp`, `send-tcal-off`, `web`. |
 
-- Python 3.13 or newer and [uv](https://docs.astral.sh/uv/) when running from source.
-- A Bambu Lab printer with LAN mode and LAN MQTT access enabled.
-- Trackers running a compatible revision of SlimeVR-Tracker-nRF.
-- A compatible SlimeVR-Tracker-nRF-Receiver exposing USB HID VID:PID
-  `1209:7690`.
-- Receiver CDC serial access when the optional final T-Cal stop stage is enabled.
-- A trusted private LAN. Automatic discovery intentionally rejects public
-  addresses.
+## Requirements
 
-Development and hardware testing currently focus on Linux. Windows binaries are
-built in CI, but Windows and macOS hardware compatibility is not yet
-systematically validated. Please report successful configurations and failures
-with exact model and firmware revisions.
+- Bambu Lab printer with LAN Only mode enabled on a trusted private LAN.
+- Trackers running compatible SlimeVR-Tracker-nRF firmware.
+- Compatible SlimeVR-Tracker-nRF-Receiver exposing USB HID VID:PID `1209:7690`
+  (and USB CDC serial when using automatic `send all tcal auto off`).
+- From source: Rust (edition 2024, `cargo`), `nsh` `0.11.0`, and GTK 4 dev
+  libraries on Linux.
 
-## Installation
+### Linux USB HID Permissions
 
-### Standalone binaries
-
-GitHub Actions builds two executables for both Linux x86_64 and Windows x86_64:
-
-- `slime-bed-cal`: command-line interface.
-- `slime-bed-cal-gui`: local browser-based graphical interface.
-
-Download the matching artifact from a GitHub Actions run and extract it. Linux
-artifact downloads may need their executable bit restored:
-
-```bash
-chmod +x slime-bed-cal slime-bed-cal-gui
-```
-
-The binaries are unsigned experimental builds. Windows SmartScreen or endpoint
-security software may therefore require an explicit local approval.
-
-### Run from source
-
-```bash
-uv sync --all-groups
-```
-
-### Linux HID access
-
-Install a udev rule so the desktop user can open the receiver without running
-the complete application as root:
+Install a udev rule so your desktop user can open the receiver without root:
 
 ```bash
 echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="7690", TAG+="uaccess"' \
@@ -98,265 +89,164 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-Unplug and reconnect the receiver after installing the rule. Distribution
-policies differ; systems without `uaccess` support may need a local
-`GROUP="plugdev", MODE="0660"` rule instead.
+Unplug and replug the receiver after installing the rule.
 
-## Graphical Interface
+## Quick Start
 
-Start the local GUI:
+### Run Native Desktop App from Source
 
 ```bash
-uv run slime-bed-cal-gui
+nsh run
 ```
 
-The tool opens a browser window automatically. It listens only on
-`127.0.0.1`; if the browser does not open, use the URL printed in the terminal.
-Every hardware-changing API call also requires the random session token embedded
-in that local page.
+### Run Loopback Web UI
 
-Use the compact `EN` / `中文` button in the header to switch the complete
-interface between English and Simplified Chinese. The choice is stored in the
-current browser, and switching languages does not interrupt an active hardware
-task.
-
-The normal workflow is:
-
-1. Add a printer, give it a name, and enter its LAN access code.
-2. Leave the IP address empty for automatic LAN discovery, or enter it when the
-   network contains multiple printers.
-3. Use **Detect printer** and **Read trackers** to verify both devices.
-4. Set the temperature range and hold time, then start calibration.
-
-The printer serial remains optional and is detected automatically. Bambu LAN
-self-signed certificates are accepted by default; enable public CA verification
-only for an endpoint with a certificate chain trusted by the computer. Multiple
-saved printers appear in the device selector.
-
-During a run, conflicting controls are locked and **Stop and turn off bed**
-remains available. Stop requests are cooperative: the active read loop exits,
-then the existing cleanup path turns off the bed and closes MQTT before the GUI
-reports that the task stopped.
-
-**Simulation** runs the complete GUI calibration flow with a dry-run printer and
-simulated tracker temperatures. It shortens waiting stages and does not contact
-the printer or receiver or write the configured CSV, so it can be used to
-preview start, progress, stop, and cleanup behavior before working with
-hardware. The CLI keeps its existing printer-only `--dry-run` behavior.
-
-The GUI reads and writes the same `slime-bed-cal.toml` used by the CLI. To use a
-different file or avoid opening a browser automatically:
+Build the Web UI bundle once, then start `slime-bed-cal web`:
 
 ```bash
-uv run slime-bed-cal-gui --config slime-bed-cal.workshop.local.toml
-uv run slime-bed-cal-gui --no-browser
+nsh package --target web -o web-dist
+cargo run -p bedcal-server -- web
 ```
 
-## Command Line Interface
-
-Read tracker temperatures:
+For a single self-contained binary with embedded Web UI assets:
 
 ```bash
-uv run slime-bed-cal --mode read-temp
+nsh package --target web -o web-dist
+cargo build --release -p bedcal-server --features embed-web
+./target/release/slime-bed-cal web
 ```
 
-Run calibration:
+Options:
 
 ```bash
-BAMBU_ACCESS_CODE=DUMMY_ACCESS_CODE \
-  uv run slime-bed-cal --mode calibrate --csv-path temp_cal.csv
+slime-bed-cal web --port 8765 --no-browser
+slime-bed-cal web --config path/to/slime-bed-cal.toml
 ```
 
-The value above is a placeholder. Replace it with your printer's LAN access code.
+### GUI Workflow
 
-For repeated use, keep printer settings in a local config file:
+1. Open **Manage / Scan…** in the left device rail (or **Devices** drawer on
+   narrow windows) to discover Bambu printers on your private LAN or add one
+   manually. Enter its LAN access code.
+2. Check live HID receiver detection and select (or leave on auto-detect) the
+   SlimeNRF USB CDC serial port used for final `send all tcal auto off`.
+3. Run **Test Printer** and **Check Trackers** to verify both links, or toggle
+   **Simulation** to preview the physics model and curves without real heat.
+4. Pick **Smooth Ramp** (recommended, default `0.5 °C/min` to `44.5 °C`) or
+   **Step & Hold** in the **Profile** tab, adjust hold duration and bed safety
+   cap, and click **Start Calibration**.
+5. **Stop & Turn Off Bed** stays accessible throughout every run. Switch
+   languages (`中文` / `EN`) or light/dark theme at any time without interrupting
+   an active run.
+
+## Configuration (`slime-bed-cal.toml`)
+
+Native Desktop, Loopback Web UI, and CLI share the same `slime-bed-cal.toml`
+format (preserving compatibility with existing `[printer]` and `[[printers]]`
+files). Resolution order: `--config`, `SLIME_BED_CAL_CONFIG`,
+`./slime-bed-cal.toml`, then your OS config directory
+(`~/.config/slimenrf-bed-calibrator/slime-bed-cal.toml` on Linux,
+`%APPDATA%\slimenrf-bed-calibrator\slime-bed-cal.toml` on Windows).
 
 ```bash
 cp slime-bed-cal.example.toml slime-bed-cal.toml
 ```
 
-`slime-bed-cal.toml`, `slime-bed-cal*.local.toml`, and `.env*` are
-gitignored. They may contain credentials and must not be committed. Fill the
-default file with your local printer settings:
-
-```toml
-[printer]
-host = "192.168.1.123"
-access_code = "DUMMY_ACCESS_CODE"
-# serial is optional; the CLI detects it from the printer TLS certificate.
-```
-
-Then run without repeating printer credentials:
-
-```bash
-uv run slime-bed-cal --mode printer-status
-```
-
-For multiple printers, use `[[printers]]` and give each printer an `id`, a
-`name`, or both:
+`slime-bed-cal.toml`, `slime-bed-cal*.local.toml`, and `.env*` are gitignored.
+Never commit credentials.
 
 ```toml
 [[printers]]
-id = "left-bed"
-name = "Left Bambu"
-host = "192.168.1.123"
-access_code = "DUMMY_LEFT_ACCESS_CODE"
-
-[[printers]]
-id = "right-bed"
-name = "Right Bambu"
-host = "192.168.1.124"
-access_code = "DUMMY_RIGHT_ACCESS_CODE"
-```
-
-Select one by id or name:
-
-```bash
-uv run slime-bed-cal --mode printer-status --printer-id left-bed
-uv run slime-bed-cal --mode printer-status --printer-name "Right Bambu"
-```
-
-If the config contains multiple printers and no printer is selected, the CLI
-stops before MQTT auth and asks for `--printer-id` or `--printer-name`.
-
-Command line options and `BAMBU_*` environment variables override the config
-file. Use `--config other-file.toml` to load a different config path.
-
-When `BAMBU_HOST` / `--host` is omitted, the CLI searches the private local IPv4
-network for Bambu printers. If exactly one printer is found, both host and
-serial are selected automatically. If multiple printers are found, pass the host
-manually:
-
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --host 192.168.1.123 \
-  --access-code DUMMY_ACCESS_CODE
-```
-
-When a host is known but `BAMBU_SERIAL` / `--serial` is omitted, the printer
-serial is auto-detected from the printer's MQTT TLS certificate. UDP LAN
-discovery is used as a fallback. Pass the serial manually only when both serial
-detection methods are blocked:
-
-```bash
-BAMBU_SERIAL=DUMMY_PRINTER_SERIAL
-```
-
-The serial is still needed internally because the printer LAN MQTT topics include
-it: `device/<serial>/request` and `device/<serial>/report`.
-
-For stronger LAN identity checking, pin the printer certificate fingerprint.
-This is optional for the default trusted-LAN workflow; with `tls_fingerprint`,
-the serial can still be auto-detected:
-
-```toml
-[printer]
+id = "lab-a1"
+name = "Bambu A1"
 host = "192.168.1.123"
 access_code = "DUMMY_ACCESS_CODE"
-tls_fingerprint = "DUMMY_SHA256_CERT_FINGERPRINT"
+# serial is optional and auto-detected from the printer's LAN TLS certificate.
+# tls_fingerprint = "OPTIONAL_SHA256_HEX"
 ```
 
-Most Bambu LAN MQTT endpoints present a printer-local self-signed certificate.
-That is normal for this workflow: the connection is still TLS-encrypted, but the
-certificate is not chained to a public CA, so normal CA verification fails. The
-CLI therefore accepts these printer-local certificates by default for trusted
-private LAN use.
-
-The default self-signed mode is still bounded before MQTT authentication: the
-host must resolve only to private or link-local LAN addresses, the TLS
-certificate must look like a Bambu printer certificate, the MQTT connection uses
-the already-validated numeric LAN address, and the certificate subject serial
-must match the configured or auto-detected serial. If `tls_fingerprint` is set,
-the certificate fingerprint must also match. Use `--verify-tls` or
-`insecure_tls = false` only if your printer endpoint has a certificate chain your
-machine can verify.
-
-Check LAN printer discovery without changing bed temperature:
+## CLI Examples
 
 ```bash
-uv run slime-bed-cal --mode printer-status \
-  --access-code DUMMY_ACCESS_CODE
-```
+# Discover Bambu printers on private LAN
+slime-bed-cal discover
 
-On a network with multiple printers this command should stop before MQTT status
-reads and ask for `BAMBU_HOST` / `--host`.
+# Verify printer MQTT connection and bed temperature
+slime-bed-cal printer-status --printer-id lab-a1
 
-Check one printer explicitly without changing bed temperature:
+# Read live tracker temperatures for 10 seconds
+slime-bed-cal read-temp --seconds 10
 
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --host 192.168.1.123 \
-  --access-code DUMMY_ACCESS_CODE
-```
+# Dry-run physics simulation from CLI
+slime-bed-cal calibrate --dry-run --end 34 --final-hold 60
 
-Dry-run the printer MQTT side without touching hardware:
+# Run smooth-ramp calibration and log CSV
+slime-bed-cal calibrate --printer-id lab-a1 --mode smooth --rate 0.5 --end 44.5 --final-hold 180 --csv temp_cal.csv
 
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --access-code DUMMY_ACCESS_CODE --dry-run
-uv run slime-bed-cal --mode set-bed \
-  --access-code DUMMY_ACCESS_CODE --dry-run --set-bed-temp 41
-uv run slime-bed-cal --mode ramp \
-  --access-code DUMMY_ACCESS_CODE --dry-run \
-  --start-temp 25 --end-temp 45
+# Run step-and-hold calibration
+slime-bed-cal calibrate --printer-id lab-a1 --mode step --step 2.0 --step-hold 120 --end 44.5 --final-hold 180
+
+# Manually send receiver T-Cal auto-off command (1200 baud is always rejected to protect USB DFU)
+slime-bed-cal send-tcal-off
 ```
 
 ## CSV Output
 
-Calibration refuses to overwrite an existing CSV file. Each row contains:
+Calibration refuses to overwrite an existing file (`create_new`). Columns:
 
 | Column | Meaning |
 | --- | --- |
-| `elapsed_s` | Monotonic seconds since the calibration run started |
-| `target_c` | Current tracker-temperature target |
-| `tracker_id` | Receiver-assigned tracker ID |
-| `temp_c` | Decoded tracker temperature in degrees Celsius |
-| `packet_type` | SlimeNRF HID packet type |
-| `raw_temp` | Raw encoded tracker temperature byte |
-| `rssi` | Raw receiver RSSI field |
+| `elapsed_s` | Monotonic seconds since start |
+| `phase` | Calibration phase (`ramping`, `holding`, `paused_stale`, `final_hold`, etc.) |
+| `target_c` | Active stage target temperature (°C) |
+| `bed_actual_c` | Measured heat-bed temperature from MQTT report (°C) |
+| `bed_target_c` | Commanded integer heat-bed setpoint (°C) |
+| `rate_c_per_min` | Sliding-window OLS tracker heating rate (°C/min) |
+| `hold_elapsed_s` | Verified hold soak elapsed seconds |
+| `tracker_id` | SlimeNRF receiver tracker ID |
+| `temp_c` | Decoded tracker temperature (°C) |
+| `packet_type` | SlimeNRF HID packet type (`0` or `2`) |
+| `raw_temp` | Raw encoded temperature byte |
+| `rssi` | Raw receiver RSSI byte |
 
-The CSV is experimental measurement data, not proof that a tracker temperature
-model is accurate. Compare repeated heating and cooling runs before drawing
-conclusions, and record the tracker, receiver, and printer firmware revisions
-alongside the file.
+## Security & Privacy
 
-## Security and Privacy
+- Loopback Web UI binds strictly to `127.0.0.1`, enforces exact
+  `Host: 127.0.0.1:<port>` on every HTTP and WebSocket route to block DNS
+  rebinding, requires a per-process 256-bit `X-Slime-Cal-Token` (constant-time
+  compared) on all `/api/*` reads and mutations, enforces `Origin` and
+  `Sec-Fetch-Site` on mutations and WebSocket upgrades, and ships a strict CSP
+  (`style-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`).
+- Stored `access_code` values and raw printer/receiver serials are never echoed
+  over HTTP or native bridge payloads. Config files are written atomically with
+  `0600` permissions on Unix.
+- Bambu LAN connections unconditionally reject non-LAN IPs (including
+  IPv4-mapped IPv6 addresses), enforce BBL X.509 issuer + matching serial CN +
+  real TLS signature verification in self-signed mode, and honor optional
+  SHA-256 certificate fingerprint pins in both self-signed and system-CA modes.
+- Receiver serial refuses `1200` baud to prevent accidental nRF52 USB DFU entry.
 
-- The GUI binds only to `127.0.0.1` and protects API calls with a random
-  per-process session token.
-- Printer LAN access codes are stored locally in TOML and are never returned by
-  the GUI API.
-- Logs mask known printer and receiver serial values, but review logs before
-  sharing them because local network details may still be operationally
-  sensitive.
-- Self-signed Bambu printer certificates are accepted only for validated private
-  or link-local targets. Configure a certificate fingerprint when stronger LAN
-  identity checking is required.
+Report security issues according to [SECURITY.md](SECURITY.md).
 
-Report security problems according to [SECURITY.md](SECURITY.md).
-
-## Development
+## Development & Packaging
 
 ```bash
-uv sync --all-groups
-uv run python -m pytest
-uv run ruff check .
-uv run ruff format --check .
-uv run basedpyright
-uv build
-uv run pyinstaller --clean --noconfirm slime-bed-cal.spec
+# Rust tests & lints
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path ext/bedcal-native/Cargo.toml --all-targets -- -D warnings
+
+# NSH type check, bundle check, and headless UI tests (using an isolated config)
+nsh check
+nsh build
+SLIME_BED_CAL_CONFIG=/tmp/bedcal-test.toml nsh test App.test.tsx
+
+# Package targets
+nsh package --target web -o web-dist
+nsh package --target linux
+nsh package --target windows
+cargo build --release -p bedcal-server --features embed-web
 ```
-
-The PyInstaller spec builds both `slime-bed-cal` and
-`slime-bed-cal-gui`. GitHub Actions runs the same spec on Linux and Windows
-and uploads the two executables as a platform-specific artifact.
-Linux binary builds additionally require `patchelf`; the spec clears an
-executable-stack marker from the bundled Python shared library so the resulting
-binary can start on hardened kernels.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Bug reports
-should include the operating system and exact printer, tracker, and receiver
-firmware revisions, with credentials and device identifiers removed.
 
 ## License
 

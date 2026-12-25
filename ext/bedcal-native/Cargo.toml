@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "bedcal-native"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+bedcal-core = { path = "../../crates/bedcal-core" }
+nsh-core = "=0.11.0"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+

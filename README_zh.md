@@ -1,87 +1,53 @@
 [English](README.md) | [简体中文](README_zh.md)
 
-# SlimeNRF 热床温度校准工具
+# SlimeNRF 热床温漂校准台
 
-这是 [SlimeVR-Tracker-nRF](https://github.com/jitingcn/SlimeVR-Tracker-nRF)
-的实验性配套工具。它以 Bambu Lab 打印机热床作为可控温度源，并通过兼容的
+[SlimeVR-Tracker-nRF](https://github.com/jitingcn/SlimeVR-Tracker-nRF)
+的实验性配套校准工作台。通过局域网控制 Bambu Lab 打印机热床作为可控热源，同时经由
 [SlimeVR-Tracker-nRF-Receiver](https://github.com/jitingcn/SlimeVR-Tracker-nRF-Receiver)
-读取追踪器温度。
+实时读取追踪器温度。
+
+项目采用共享 Rust 核心引擎（`bedcal-core`）、Native Shell（`nsh` 0.11.0）界面层，以及本地回环 Web 服务与 CLI 工具（`slime-bed-cal`）。同时支持 Windows 原生桌面、Linux 原生桌面、本地浏览器 Web 界面与命令行运行。
 
 ## 实验状态
 
-本项目目前仍属于实验。校准方法的准确性、可重复性和实际用途尚未得到确认，
-请勿将其作为生产级校准系统使用。
+本项目仍处于实验阶段。校准方法的精度、可重复性与实际收益尚未在全部硬件组合中得到充分证实，请勿将其视为生产级校准系统。
 
-打印机、追踪器和接收器的固件更新都可能改变本工具依赖的接口。目前尚未系统
-验证不同 Bambu Lab 打印机型号、打印机固件、操作系统或 SlimeNRF 固件版本的
-兼容性。
+打印机、追踪器和接收器的固件更新可能改变本工具所依赖的接口，使用前请在目标设备与固件版本上核实行为。
 
 ## 安全须知
 
-本工具能够控制真实打印机的热床。运行期间切勿让打印机无人看管，应保持打印机
-自身的热保护功能开启，并在每次运行后直接在打印机上确认热床目标温度已经恢复
-为 0 °C。进程崩溃、断电、USB 故障或网络中断都可能导致软件清理命令无法送达
-打印机。
+本工具直接控制真实打印机热床。运行期间切勿让打印机无人值守，必须保持打印机自身热保护开启，并在每次运行后直接在打印机屏幕确认热床目标温度归零（`0 °C`）。程序异常退出、断电、USB 断开或网络中断都可能阻止软件关火指令送达打印机。
 
-操作真实硬件前，请先使用 GUI 的 **模拟运行** 或 CLI 的 `--dry-run`。本项目
-与 Bambu Lab 或 SlimeVR 项目不存在官方隶属或背书关系。
+操作真实硬件前，请先启用界面的 **模拟模式**（本地热力学模型 40× 加速，不发送任何真实加热指令）或 CLI 的 `--dry-run` 预演流程。本项目与 Bambu Lab 或 SlimeVR 无任何官方关联或背书。
 
-## 功能
+## 核心控温与恒温保持改进
 
-- 从 SlimeNRF 接收器 HID 报告流读取追踪器温度。
-- 通过 LAN MQTT 发送 Bambu `gcode_line` 载荷控制打印机热床。
-- 将校准采样记录为 CSV。
-- 可选运行最终 T-Cal 阶段，并且仅在接收器明确确认后发送
-  `send all tcal auto off`。
+- **环境温度自适应恒速升温**：闭环串级控制器综合前馈、75 秒滑动窗口最小二乘斜率估计（`dT/dt`）与环境热损扰动观测器（`d_hat ∈ [-8, +25] °C`），并在升温滞后、被动降温滞后及热床安全上限处执行抗积分饱和。无论冬季低温房间、常温环境、封箱高温还是中途冷风扰动，均能将追踪器升温速率稳定控制在设定值（默认 `0.5 °C/min`，远低于 SlimeNRF 固件 `2.4 °C/min` 采样丢弃阈值）。
+- **匹配固件 45 °C 截断上限**：默认目标终温设为 `44.5 °C`。SlimeNRF 固件默认 T-Cal 温度区间为 `[10, 45) °C`（`0.5 °C` 分箱），`≥ 45.0 °C` 的采样会被固件丢弃。
+- **精确恒温保持计时**：独立保持状态机区分追踪器均温与单点上下界以兼容热床表面温差，引入 `0.5 °C` 施密特滞回防止 HID 半度量化跳动误清零；短暂无线掉包时暂停计时并保留已累计的有效保持时长，超过总容忍上限才重置。
+- **磁性热床负温保护**：检测到磁性热床诱发追踪器磁力计干扰导致的负温反号读数时立即拒绝或中止加热，并提示先执行 `send all mag off`。
+- **可靠关火清理**：点击停止、Ctrl-C、关闭窗口、运行出错或正常结束均会发送 `M104 S0` 与 `M140 S0`（含限时重连与状态回执校验），并在界面明确显示热床归零是否已确认。`--keep-heat` 仅在正常完成时生效，不会跳过停止或故障保护关火。
 
-常规校准流程会发现选定的追踪器，依次执行设定的追踪器温度目标，等待所有选定
-追踪器在配置的保持时间内进入容差范围，并记录每个收到的采样。自适应模式会
-根据实测追踪器升温速度逐步提高热床目标温度。可选的最终阶段会同时等待热床和
-追踪器满足条件，再通知接收器关闭自动 T-Cal。
+## 支持形态
 
-## 要求与兼容性
+| 形态 | 入口 | 说明 |
+| --- | --- | --- |
+| **Windows 原生桌面** | `nsh package --target windows` | 原生 Win32 界面 + 进程内 Rust HID/CDC/MQTT 桥接（`bedcal-native`）。 |
+| **Linux 原生桌面** | `nsh package --target linux` | 原生 GTK 4 界面 + 进程内 Rust HID/CDC/MQTT 桥接（`bedcal-native`）。 |
+| **本地回环 Web 界面** | `slime-bed-cal web` | 严格绑定 `127.0.0.1`，全路由校验 `Host` 防 DNS 重绑定，所有读写 API 需随机会话令牌，严格 CSP，WebSocket 首帧鉴权推送实时曲线。 |
+| **命令行 CLI** | `slime-bed-cal <子命令>` | 支持 `discover`、`printer-status`、`read-temp`、`calibrate`、`set-bed`、`ramp`、`send-tcal-off`、`web`。 |
 
-- 从源码运行时需要 Python 3.13 或更高版本，以及
-  [uv](https://docs.astral.sh/uv/)。
-- 支持 LAN 模式和 LAN MQTT 访问的 Bambu Lab 打印机。
-- 运行兼容版本 SlimeVR-Tracker-nRF 固件的追踪器。
-- 提供 USB HID VID:PID `1209:7690` 的兼容
-  SlimeVR-Tracker-nRF-Receiver。
-- 启用可选的最终 T-Cal 停止阶段时，需要接收器 CDC 串口访问权限。
-- 可信的私有局域网；自动发现会主动拒绝公网地址。
+## 环境要求
 
-当前开发和硬件测试主要在 Linux 上进行。CI 会构建 Windows 二进制文件，但
-尚未系统验证 Windows 和 macOS 的硬件兼容性。欢迎在问题报告中提供准确的型号
-和固件版本，以及成功或失败的结果。
+- 在可信私有局域网内开启 LAN Only 模式的 Bambu Lab 打印机。
+- 运行兼容 SlimeVR-Tracker-nRF 固件的追踪器。
+- 提供 USB HID `1209:7690` 的兼容 SlimeVR-Tracker-nRF-Receiver（启用终温自动关闭 T-Cal 时需 USB CDC 串口）。
+- 源码构建需要 Rust（2024 edition、`cargo`）、`nsh 0.11.0`，Linux 构建另需 GTK 4 开发库。
 
-## 安装
+### Linux USB HID 权限配置
 
-### 独立二进制文件
-
-GitHub Actions 会分别为 Linux x86_64 和 Windows x86_64 构建两个可执行文件：
-
-- `slime-bed-cal`：命令行界面。
-- `slime-bed-cal-gui`：本地浏览器图形界面。
-
-从 GitHub Actions 运行记录下载并解压对应平台的 artifact。Linux 下载后的
-文件可能需要恢复可执行权限：
-
-```bash
-chmod +x slime-bed-cal slime-bed-cal-gui
-```
-
-这些二进制文件是未签名的实验构建，因此 Windows SmartScreen 或终端安全软件
-可能要求用户进行明确的本地确认。
-
-### 从源码运行
-
-```bash
-uv sync --all-groups
-```
-
-### Linux HID 权限
-
-安装 udev 规则，使桌面用户无需以 root 身份运行完整应用即可打开接收器：
+安装 udev 规则以便普通桌面用户打开接收器，无需使用 root 运行：
 
 ```bash
 echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="7690", TAG+="uaccess"' \
@@ -90,240 +56,141 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-安装规则后拔出并重新连接接收器。不同发行版的策略有所区别，不支持
-`uaccess` 的系统可能需要使用本地
-`GROUP="plugdev", MODE="0660"` 规则。
+安装后重新插拔接收器。
 
-## 图形界面
+## 快速开始
 
-启动本地 GUI：
+### 源码运行原生桌面应用
 
 ```bash
-uv run slime-bed-cal-gui
+nsh run
 ```
 
-工具会自动打开浏览器窗口。服务仅监听 `127.0.0.1`；如果浏览器没有自动
-打开，请使用终端中打印的地址。每个会改变硬件状态的 API 请求还必须携带嵌入
-本地页面的随机会话令牌。
+### 运行本地回环 Web 界面
 
-右上角的 `EN` / `中文` 按钮可以即时切换完整的简体中文和英文界面。语言
-选择保存在当前浏览器中，切换语言不会中断正在运行的硬件任务。
-
-常规操作流程：
-
-1. 添加打印机，填写名称和 LAN 访问码。
-2. 留空 IP 地址以自动发现局域网打印机；网络中存在多台打印机时可手动填写。
-3. 使用 **检测打印机** 和 **读取追踪器** 验证两个设备。
-4. 设置温度范围和保持时间，然后开始校准。
-
-打印机序列号是可选项，工具会自动检测。默认接受 Bambu LAN 自签名证书；只有
-端点证书链能够被当前计算机信任时，才应开启公共 CA 验证。保存多台打印机后，
-它们会出现在设备选择器中。
-
-运行期间会锁定冲突控件，但 **停止并关闭热床** 始终保持可用。停止请求是协作
-式的：活动读取循环先退出，然后现有清理路径关闭热床并断开 MQTT，最后 GUI
-才会报告任务已经停止。
-
-**模拟运行** 使用 dry-run 打印机和模拟追踪器温度执行完整 GUI 校准流程。它会
-缩短等待阶段，不会连接打印机或接收器，也不会写入配置的 CSV，因此可以在操作
-硬件前预览启动、进度、停止和清理行为。CLI 继续保留仅模拟打印机侧的
-`--dry-run` 行为。
-
-GUI 与 CLI 共用 `slime-bed-cal.toml`。使用其他文件或禁止自动打开浏览器：
+打包 Web 静态资源后启动 `slime-bed-cal web`：
 
 ```bash
-uv run slime-bed-cal-gui --config slime-bed-cal.workshop.local.toml
-uv run slime-bed-cal-gui --no-browser
+nsh package --target web -o web-dist
+cargo run -p bedcal-server -- web
 ```
 
-## 命令行界面
-
-读取追踪器温度：
+构建内嵌 Web 界面的单文件可执行程序：
 
 ```bash
-uv run slime-bed-cal --mode read-temp
+nsh package --target web -o web-dist
+cargo build --release -p bedcal-server --features embed-web
+./target/release/slime-bed-cal web
 ```
 
-运行校准：
+常用参数：
 
 ```bash
-BAMBU_ACCESS_CODE=DUMMY_ACCESS_CODE \
-  uv run slime-bed-cal --mode calibrate --csv-path temp_cal.csv
+slime-bed-cal web --port 8765 --no-browser
+slime-bed-cal web --config path/to/slime-bed-cal.toml
 ```
 
-上面的值是占位符，请替换为打印机 LAN 访问码。
+### 界面使用流程
 
-重复使用时，可把打印机设置保存在本地配置文件中：
+1. 在左侧设备栏（窄窗口为左上角菜单抽屉）点击 **管理 / 扫描…**，一键扫描局域网 Bambu 打印机或手动填写 IP，输入 LAN 访问码并保存。
+2. 确认 SlimeNRF HID 接收器检测状态，并选择（或保持自动检测）用于终温后发送 `send all tcal auto off` 的接收器 USB 串口。
+3. 使用 **测试打印机** 与 **检测追踪器** 自检连接，或打开 **模拟模式** 预览升温与保持曲线。
+4. 在 **校准参数** 标签页选择 **平滑恒速升温（推荐）** 或 **阶梯分段保持**，确认终温（默认 `44.5 °C`）、速率、保持时长与热床上限，点击 **开始校准**。
+5. 运行全程可随时点击 **紧急停止并关热床**；切换 `中文` / `EN` 或浅色/深色主题不会中断当前任务。
+
+## 配置文件（`slime-bed-cal.toml`）
+
+原生桌面、本地 Web 与 CLI 共用同一份 `slime-bed-cal.toml`（完整兼容原有 `[printer]` 与 `[[printers]]` 格式）。查找顺序：`--config`、`SLIME_BED_CAL_CONFIG`、`./slime-bed-cal.toml`，随后是系统配置目录（Linux 为 `~/.config/slimenrf-bed-calibrator/slime-bed-cal.toml`，Windows 为 `%APPDATA%\slimenrf-bed-calibrator\slime-bed-cal.toml`）。
 
 ```bash
 cp slime-bed-cal.example.toml slime-bed-cal.toml
 ```
 
-`slime-bed-cal.toml`、`slime-bed-cal*.local.toml` 和 `.env*` 已被 Git
-忽略。它们可能包含凭据，不能提交。编辑默认配置：
-
-```toml
-[printer]
-host = "192.168.1.123"
-access_code = "DUMMY_ACCESS_CODE"
-# serial 是可选项；CLI 会从打印机 TLS 证书自动检测。
-```
-
-之后无需重复输入凭据：
-
-```bash
-uv run slime-bed-cal --mode printer-status
-```
-
-配置多台打印机时，使用 `[[printers]]` 并为每台打印机设置 `id`、`name`
-或两者：
+`slime-bed-cal.toml`、`slime-bed-cal*.local.toml` 和 `.env*` 已加入 `.gitignore`，切勿提交凭据。
 
 ```toml
 [[printers]]
-id = "left-bed"
-name = "Left Bambu"
-host = "192.168.1.123"
-access_code = "DUMMY_LEFT_ACCESS_CODE"
-
-[[printers]]
-id = "right-bed"
-name = "Right Bambu"
-host = "192.168.1.124"
-access_code = "DUMMY_RIGHT_ACCESS_CODE"
-```
-
-通过 ID 或名称选择：
-
-```bash
-uv run slime-bed-cal --mode printer-status --printer-id left-bed
-uv run slime-bed-cal --mode printer-status --printer-name "Right Bambu"
-```
-
-如果配置包含多台打印机但没有选中任何一台，CLI 会在 MQTT 认证前停止，并要求
-提供 `--printer-id` 或 `--printer-name`。
-
-命令行选项和 `BAMBU_*` 环境变量会覆盖配置文件。使用
-`--config other-file.toml` 加载其他配置路径。
-
-省略 `BAMBU_HOST` / `--host` 时，CLI 会在私有本地 IPv4 网络中搜索 Bambu
-打印机。如果只发现一台，主机和序列号都会自动选中；如果发现多台，请手动指定
-主机：
-
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --host 192.168.1.123 \
-  --access-code DUMMY_ACCESS_CODE
-```
-
-已知主机但省略 `BAMBU_SERIAL` / `--serial` 时，工具会从打印机 MQTT TLS
-证书自动检测序列号，并以 UDP LAN 发现作为后备。只有两种检测方式都被阻止时，
-才需要手动传入：
-
-```bash
-BAMBU_SERIAL=DUMMY_PRINTER_SERIAL
-```
-
-打印机 LAN MQTT 主题包含序列号，因此内部仍需要它：
-`device/<serial>/request` 和 `device/<serial>/report`。
-
-如需更强的局域网身份验证，可固定打印机证书指纹。默认可信局域网流程不强制
-要求；配置 `tls_fingerprint` 后仍可自动检测序列号：
-
-```toml
-[printer]
+id = "lab-a1"
+name = "Bambu A1"
 host = "192.168.1.123"
 access_code = "DUMMY_ACCESS_CODE"
-tls_fingerprint = "DUMMY_SHA256_CERT_FINGERPRINT"
+# serial 可留空，连接时会从打印机局域网 TLS 证书自动识别。
+# tls_fingerprint = "OPTIONAL_SHA256_HEX"
 ```
 
-多数 Bambu LAN MQTT 端点使用打印机本地自签名证书，这对该流程是正常现象。
-连接仍经过 TLS 加密，但证书不链接公共 CA，因此普通 CA 验证会失败。CLI 默认
-允许在可信私有局域网中使用此类证书。
-
-在 MQTT 认证之前，默认自签名模式仍受到限制：主机只能解析为私有或链路本地
-地址，TLS 证书必须符合 Bambu 打印机证书特征，MQTT 连接使用已经验证的数字
-局域网地址，并且证书主题序列号必须与配置或自动检测值一致。如果设置了
-`tls_fingerprint`，证书指纹也必须匹配。只有打印机端点提供当前计算机能够
-验证的证书链时，才使用 `--verify-tls` 或 `insecure_tls = false`。
-
-在不改变热床温度的情况下检查局域网打印机发现：
+## CLI 示例
 
 ```bash
-uv run slime-bed-cal --mode printer-status \
-  --access-code DUMMY_ACCESS_CODE
+# 扫描私有局域网中的 Bambu 打印机
+slime-bed-cal discover
+
+# 检查打印机 MQTT 连接与当前热床温度
+slime-bed-cal printer-status --printer-id lab-a1
+
+# 读取 10 秒追踪器温度
+slime-bed-cal read-temp --seconds 10
+
+# 命令行运行本地热力学模拟
+slime-bed-cal calibrate --dry-run --end 34 --final-hold 60
+
+# 平滑恒速升温校准并导出 CSV
+slime-bed-cal calibrate --printer-id lab-a1 --mode smooth --rate 0.5 --end 44.5 --final-hold 180 --csv temp_cal.csv
+
+# 阶梯分段保持校准
+slime-bed-cal calibrate --printer-id lab-a1 --mode step --step 2.0 --step-hold 120 --end 44.5 --final-hold 180
+
+# 手动发送接收器 T-Cal 关闭指令（禁止 1200 波特率以防误触发 USB DFU）
+slime-bed-cal send-tcal-off
 ```
 
-网络中有多台打印机时，此命令应在 MQTT 状态读取前停止，并要求提供
-`BAMBU_HOST` / `--host`。
+## CSV 记录字段
 
-明确检查一台打印机且不改变热床温度：
+程序拒绝覆盖已有 CSV 文件。字段如下：
 
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --host 192.168.1.123 \
-  --access-code DUMMY_ACCESS_CODE
-```
-
-仅 dry-run 打印机 MQTT 侧，不接触硬件：
-
-```bash
-uv run slime-bed-cal --mode printer-status \
-  --access-code DUMMY_ACCESS_CODE --dry-run
-uv run slime-bed-cal --mode set-bed \
-  --access-code DUMMY_ACCESS_CODE --dry-run --set-bed-temp 41
-uv run slime-bed-cal --mode ramp \
-  --access-code DUMMY_ACCESS_CODE --dry-run \
-  --start-temp 25 --end-temp 45
-```
-
-## CSV 输出
-
-校准流程拒绝覆盖已有 CSV 文件。每一行包含：
-
-| 列 | 含义 |
+| 字段 | 说明 |
 | --- | --- |
-| `elapsed_s` | 从校准开始计算的单调时钟秒数 |
-| `target_c` | 当前追踪器温度目标 |
-| `tracker_id` | 接收器分配的追踪器 ID |
-| `temp_c` | 解码后的追踪器温度，单位为摄氏度 |
-| `packet_type` | SlimeNRF HID 数据包类型 |
-| `raw_temp` | 原始编码温度字节 |
-| `rssi` | 接收器原始 RSSI 字段 |
-
-CSV 是实验测量数据，不能证明追踪器温度模型准确。得出结论前应比较多次升温和
-降温运行，并把追踪器、接收器和打印机固件版本与文件一起记录。
+| `elapsed_s` | 自校准启动起的单调秒数 |
+| `phase` | 当前阶段（`ramping`、`holding`、`paused_stale`、`final_hold` 等） |
+| `target_c` | 当前阶段目标温度（°C） |
+| `bed_actual_c` | 打印机上报的热床实测温度（°C） |
+| `bed_target_c` | 当前下发的整数热床设定温度（°C） |
+| `rate_c_per_min` | 滑动窗口最小二乘实测追踪器升温速率（°C/min） |
+| `hold_elapsed_s` | 已累计的有效恒温保持秒数 |
+| `tracker_id` | 接收器分配的追踪器编号 |
+| `temp_c` | 解码后的追踪器温度（°C） |
+| `packet_type` | SlimeNRF HID 数据包类型（`0` 或 `2`） |
+| `raw_temp` | 原始温度编码字节 |
+| `rssi` | 原始接收器 RSSI 字段 |
 
 ## 安全与隐私
 
-- GUI 仅绑定 `127.0.0.1`，并使用每个进程随机生成的会话令牌保护 API。
-- 打印机 LAN 访问码以 TOML 保存在本地，GUI API 不会将其返回。
-- 日志会掩码已知的打印机和接收器序列号，但分享前仍应检查，因为本地网络详情
-  也可能属于敏感运行信息。
-- 只有已经验证的私有或链路本地目标可以使用 Bambu 自签名证书。需要更强局域网
-  身份验证时，请配置证书指纹。
+- 本地 Web 界面仅监听 `127.0.0.1`，所有路由严格验证 `Host: 127.0.0.1:<port>` 防止 DNS 重绑定；全部 `/api/*` 读写接口均需通过常量时间比对的 256 位 `X-Slime-Cal-Token` 会话令牌；变更请求与 WebSocket 升级严格校验 `Origin` 与 `Sec-Fetch-Site`，并启用严格 CSP（`style-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`）。
+- 访问码与完整序列号不会通过 HTTP 或原生桥接返回给前端；配置文件采用原子替换写入，Unix 下创建即设为 `0600` 权限。
+- Bambu 局域网连接无条件拒绝公网/环回地址（含 IPv4 映射 IPv6），自签名模式下校验 BBL 签发者、证书序列号与真实 TLS 签名，并支持可选 SHA-256 指纹锁定。
+- 串口工具永久禁止 `1200` 波特率，避免意外触发 nRF52 接收器进入 USB DFU。
 
-安全问题请按照 [SECURITY.md](SECURITY.md) 报告。
+安全问题请按 [SECURITY.md](SECURITY.md) 说明报告。
 
-## 开发
+## 开发与打包
 
 ```bash
-uv sync --all-groups
-uv run python -m pytest
-uv run ruff check .
-uv run ruff format --check .
-uv run basedpyright
-uv build
-uv run pyinstaller --clean --noconfirm slime-bed-cal.spec
+# Rust 测试与严格 Clippy 检查
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path ext/bedcal-native/Cargo.toml --all-targets -- -D warnings
+
+# NSH 类型检查、打包校验与无头界面测试（务必指定临时配置文件）
+nsh check
+nsh build
+SLIME_BED_CAL_CONFIG=/tmp/bedcal-test.toml nsh test App.test.tsx
+
+# 打包各平台产物
+nsh package --target web -o web-dist
+nsh package --target linux
+nsh package --target windows
+cargo build --release -p bedcal-server --features embed-web
 ```
-
-PyInstaller spec 会同时构建 `slime-bed-cal` 和 `slime-bed-cal-gui`。
-GitHub Actions 在 Linux 和 Windows 上运行同一 spec，并将两个可执行文件作为
-平台 artifact 上传。Linux 二进制构建还需要 `patchelf`；spec 会清除打包
-Python 共享库的可执行栈标记，使产物可以在强化内核上启动。
-
-提交拉取请求前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。问题报告应包含操作
-系统，以及准确的打印机、追踪器和接收器固件版本，并删除凭据和设备标识。
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。
+采用 [MIT License](LICENSE) 开源许可。

@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  NSH_VERSION: v0.11.0
+  CARGO_TERM_COLOR: always
+
 jobs:
   quality:
     runs-on: ubuntu-latest
@@ -14,84 +18,205 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v5
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
-          python-version: "3.13"
+          components: clippy, rustfmt
 
-      - name: Install dependencies
-        run: uv sync --locked --all-groups
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
-      - name: Lint
-        run: uv run ruff check .
+      - name: Install Linux GTK 4 development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libgtk-4-dev libudev-dev pkg-config
 
-      - name: Check formatting
-        run: uv run ruff format --check .
+      - name: Install pinned NSH CLI (Linux x86_64)
+        run: |
+          work=$(mktemp -d)
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz" -o "$work/nsh-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz.sha256" -o "$work/nsh-linux-x86_64.tar.gz.sha256"
+          (cd "$work" && sha256sum -c nsh-linux-x86_64.tar.gz.sha256)
+          tar -xzf "$work/nsh-linux-x86_64.tar.gz" -C "$work"
+          test -x "$work/nsh/bin/nsh"
+          rm -rf "$HOME/.nsh"
+          mv "$work/nsh" "$HOME/.nsh"
+          rm -rf "$work"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          "$HOME/.nsh/bin/nsh" --version
 
-      - name: Type check
-        run: uv run basedpyright
+      - name: Rust formatting check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path ext/bedcal-native/Cargo.toml -- --check
 
-      - name: Test
-        run: uv run python -m pytest
+      - name: Rust clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build distributions
-        run: uv build
+      - name: Rust tests (workspace)
+        run: cargo test --workspace
 
-  binaries:
+      - name: Rust clippy (bedcal-native)
+        run: cargo clippy --manifest-path ext/bedcal-native/Cargo.toml --all-targets -- -D warnings
+
+      - name: NSH type check and bundle build
+        run: |
+          nsh check
+          nsh build
+
+      - name: NSH headless UI tests
+        run: |
+          TMP_CFG=$(mktemp -u /tmp/bedcal-ci-test-XXXXXX.toml)
+          SLIME_BED_CAL_CONFIG="$TMP_CFG" nsh test App.test.tsx
+          rm -f "$TMP_CFG"
+
+  packages:
     needs: quality
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            nsh-target: linux
             artifact-name: slimenrf-bed-calibrator-linux-x86_64
           - os: windows-latest
+            nsh-target: windows
             artifact-name: slimenrf-bed-calibrator-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: "3.13"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: uv sync --locked --all-groups
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux packaging dependency
+      - name: Install Linux GTK 4 development dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends patchelf
+          sudo apt-get install --no-install-recommends -y libgtk-4-dev libudev-dev pkg-config
 
-      - name: Build CLI and GUI executables
-        run: >-
-          uv run pyinstaller
-          --clean
-          --noconfirm
-          --distpath "dist/${{ matrix.artifact-name }}"
-          --workpath "build/pyinstaller/${{ matrix.artifact-name }}"
-          slime-bed-cal.spec
+      - name: Install pinned NSH CLI (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          work=$(mktemp -d)
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz" -o "$work/nsh-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-x86_64.tar.gz.sha256" -o "$work/nsh-linux-x86_64.tar.gz.sha256"
+          (cd "$work" && sha256sum -c nsh-linux-x86_64.tar.gz.sha256)
+          tar -xzf "$work/nsh-linux-x86_64.tar.gz" -C "$work"
+          test -x "$work/nsh/bin/nsh"
+          rm -rf "$HOME/.nsh"
+          mv "$work/nsh" "$HOME/.nsh"
+          rm -rf "$work"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          "$HOME/.nsh/bin/nsh" --version
 
-      - name: Smoke-test executables
-        run: uv run python scripts/smoke_binaries.py "dist/${{ matrix.artifact-name }}"
+      - name: Install pinned NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "nsh-install"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $zip = Join-Path $work "nsh-windows-x86_64.zip"
+          $shaFile = Join-Path $work "nsh-windows-x86_64.zip.sha256"
+          Invoke-WebRequest -Uri "https://github.com/longbridge/nsh/releases/download/$env:NSH_VERSION/nsh-windows-x86_64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/longbridge/nsh/releases/download/$env:NSH_VERSION/nsh-windows-x86_64.zip.sha256" -OutFile $shaFile
+          $expected = (Get-Content $shaFile -Raw).Trim().Split()[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "NSH SHA-256 mismatch: expected $expected got $actual" }
+          Expand-Archive -Path $zip -DestinationPath $work -Force
+          $nshExe = Join-Path $work "nsh\bin\nsh.exe"
+          if (-not (Test-Path $nshExe)) { throw "Extracted archive missing nsh\bin\nsh.exe" }
+          $nshBin = Join-Path $work "nsh\bin"
+          $nshBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $nshExe --version
 
-      - name: Include license and usage documentation
-        run: >-
-          uv run python -c
-          "from pathlib import Path; from shutil import copy2;
-          target = Path(r'dist/${{ matrix.artifact-name }}');
-          copy2('LICENSE', target); copy2('README.md', target);
-          copy2('README_zh.md', target)"
+      - name: Package Web UI bundle
+        run: nsh package --target web -o web-dist
 
-      - name: Upload executables
+      - name: Build self-contained CLI and Web server
+        run: cargo build --release -p bedcal-server --features embed-web
+
+      - name: Package native desktop app
+        run: nsh package --target ${{ matrix.nsh-target }} -o desktop-out
+
+      - name: Smoke-test CLI and build release archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          out="dist/${{ matrix.artifact-name }}"
+          mkdir -p "$out" release-assets
+          cp -a "desktop-out/SlimeNRF Bed Calibrator" "$out/"
+          cp target/release/slime-bed-cal "$out/"
+          "$out/slime-bed-cal" --help > /dev/null
+          TMP_CFG=$(mktemp -u /tmp/bedcal-smoke-XXXXXX.toml)
+          "$out/slime-bed-cal" --config "$TMP_CFG" calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
+          rm -f "$TMP_CFG"
+          cp LICENSE README.md README_zh.md slime-bed-cal.example.toml "$out/"
+          tar -C dist -czf "release-assets/${{ matrix.artifact-name }}.tar.gz" "${{ matrix.artifact-name }}"
+          tar -tzf "release-assets/${{ matrix.artifact-name }}.tar.gz" | head -n 40
+
+      - name: Smoke-test CLI and build release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "dist/${{ matrix.artifact-name }}"
+          New-Item -ItemType Directory -Force -Path $out, "release-assets" | Out-Null
+          Copy-Item -Recurse -Force "desktop-out\SlimeNRF Bed Calibrator" $out
+          Copy-Item "target/release/slime-bed-cal.exe" $out
+          & "$out/slime-bed-cal.exe" --help | Out-Null
+          $tmpCfg = Join-Path $env:RUNNER_TEMP "bedcal-smoke.toml"
+          & "$out/slime-bed-cal.exe" --config $tmpCfg calibrate --dry-run --end 28 --final-hold 5 --final-tracker-min 26
+          Remove-Item -Force -ErrorAction SilentlyContinue $tmpCfg
+          Copy-Item LICENSE, README.md, README_zh.md, slime-bed-cal.example.toml $out
+          Compress-Archive -Path $out -DestinationPath "release-assets/${{ matrix.artifact-name }}.zip" -Force
+          Get-ChildItem -Path $out
+
+      - name: Upload platform release archive
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact-name }}
-          path: dist/${{ matrix.artifact-name }}/
+          path: release-assets/
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    needs: packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: Prepare versioned assets and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-upload
+          mv release-staging/slimenrf-bed-calibrator-linux-x86_64.tar.gz \
+            "release-upload/slimenrf-bed-calibrator-${TAG}-linux-x86_64.tar.gz"
+          mv release-staging/slimenrf-bed-calibrator-windows-x86_64.zip \
+            "release-upload/slimenrf-bed-calibrator-${TAG}-windows-x86_64.zip"
+          (cd release-upload && sha256sum * > SHA256SUMS.txt)
+          cat release-upload/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-upload/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-upload/* \
+              --repo "${{ github.repository }}" \
+              --title "$TAG" \
+              --generate-notes
+          fi

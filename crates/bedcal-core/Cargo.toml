@@ -1,0 +1,32 @@
+[package]
+name = "bedcal-core"
+description = "Ambient-invariant heat-bed temperature calibration engine, Bambu LAN MQTT client, and SlimeNRF HID/CDC drivers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+hidapi = { version = "2.6", default-features = false, features = ["linux-static-hidraw"] }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = "0.7"
+toml = "0.8"
+x509-parser = "0.16"
+
+[dev-dependencies]
+rcgen = "0.13"
