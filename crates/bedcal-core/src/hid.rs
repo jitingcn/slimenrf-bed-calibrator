@@ -1,5 +1,6 @@
 //! SlimeNRF USB HID receiver discovery and temperature packet decoding (Linux hidraw & Windows Win32 HID).
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use hidapi::HidApi;
@@ -10,6 +11,7 @@ use crate::masking::{mask_hid_path, mask_serial};
 
 pub const SLIME_VID: u16 = 0x1209;
 pub const SLIME_PID: u16 = 0x7690;
+pub const SLIME_MAIN_USAGE_PAGE: u16 = 0x0001;
 pub const REPORT_SIZE: usize = 64;
 const HIDAPI_READ_BUFFER_SIZE: usize = REPORT_SIZE + 1;
 pub const NORMAL_PACKET_SIZE: usize = 16;
@@ -114,29 +116,177 @@ pub fn parse_normal_report(report: &[u8], received_at: Instant) -> Vec<TempSampl
     samples
 }
 
+fn is_vendor_usage_page(usage_page: u16) -> bool {
+    usage_page != 0 && usage_page != SLIME_MAIN_USAGE_PAGE
+}
+
+fn normalized_serial_key(serial: &str) -> String {
+    serial.trim().to_ascii_uppercase()
+}
+
+fn single_main_candidate<'a>(candidates: &[&'a HidDeviceInfo]) -> Option<&'a HidDeviceInfo> {
+    let mut has_unserialized_main = false;
+    let mut serials_with_usage_page = HashSet::new();
+    for device in candidates {
+        let serial_key = normalized_serial_key(&device.serial);
+        if device.usage_page == SLIME_MAIN_USAGE_PAGE && serial_key.is_empty() {
+            has_unserialized_main = true;
+        }
+        if device.usage_page != 0 && !serial_key.is_empty() {
+            serials_with_usage_page.insert(serial_key);
+        }
+    }
+
+    let mut matched = candidates.iter().copied().filter(|device| {
+        if device.usage_page == SLIME_MAIN_USAGE_PAGE {
+            return true;
+        }
+        if device.usage_page != 0 {
+            return false;
+        }
+        let serial_key = normalized_serial_key(&device.serial);
+        if serial_key.is_empty() {
+            !has_unserialized_main
+        } else {
+            !serials_with_usage_page.contains(&serial_key)
+        }
+    });
+    let first = matched.next()?;
+    matched.next().is_none().then_some(first)
+}
+
+/// Filters raw `1209:7690` HID interfaces down to the main tracker interface per receiver.
+///
+/// Excludes non-zero vendor usage pages like `0xFF00` data collect and `0xFF01` console,
+/// deduplicates paths, and falls back to the lowest `interface_number` among `usage_page == 0`
+/// interfaces only when no sibling with the same non-empty serial reports a non-zero `usage_page`,
+/// or when no unserialized sibling reports `usage_page == 0x0001`.
+#[must_use]
+pub fn filter_slime_hid_interfaces(candidates: Vec<HidDeviceInfo>) -> Vec<HidDeviceInfo> {
+    let mut excluded_paths = HashSet::new();
+    let mut serials_with_usage_page = HashSet::new();
+    let mut path_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut deduped: Vec<HidDeviceInfo> = Vec::with_capacity(candidates.len());
+
+    for device in candidates {
+        if device.usage_page != 0 {
+            let serial_key = normalized_serial_key(&device.serial);
+            if !serial_key.is_empty() {
+                serials_with_usage_page.insert(serial_key);
+            }
+        }
+        if is_vendor_usage_page(device.usage_page) {
+            excluded_paths.insert(device.path);
+            continue;
+        }
+        if let Some(&slot) = path_to_slot.get(&device.path) {
+            let existing = &mut deduped[slot];
+            if existing.usage_page == 0 && device.usage_page == SLIME_MAIN_USAGE_PAGE {
+                existing.usage_page = device.usage_page;
+                existing.usage = device.usage;
+                if existing.interface_number < 0 && device.interface_number >= 0 {
+                    existing.interface_number = device.interface_number;
+                }
+            }
+            if existing.serial.trim().is_empty() && !device.serial.trim().is_empty() {
+                existing.serial = device.serial;
+                existing.masked_serial = device.masked_serial;
+                existing.masked_path = device.masked_path;
+            }
+        } else {
+            path_to_slot.insert(device.path.clone(), deduped.len());
+            deduped.push(device);
+        }
+    }
+    deduped.retain(|device| {
+        if excluded_paths.contains(&device.path) {
+            let serial_key = normalized_serial_key(&device.serial);
+            if !serial_key.is_empty() {
+                serials_with_usage_page.insert(serial_key);
+            }
+            false
+        } else {
+            true
+        }
+    });
+
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (slot, device) in deduped.iter().enumerate() {
+        groups
+            .entry(normalized_serial_key(&device.serial))
+            .or_default()
+            .push(slot);
+    }
+
+    let mut keep = vec![false; deduped.len()];
+    for (serial_key, slots) in groups {
+        let has_main = slots
+            .iter()
+            .any(|&slot| deduped[slot].usage_page == SLIME_MAIN_USAGE_PAGE);
+        if has_main {
+            for slot in slots {
+                if deduped[slot].usage_page == SLIME_MAIN_USAGE_PAGE {
+                    keep[slot] = true;
+                }
+            }
+            continue;
+        }
+
+        if !serial_key.is_empty() && serials_with_usage_page.contains(&serial_key) {
+            continue;
+        }
+
+        let min_iface = slots
+            .iter()
+            .map(|&slot| deduped[slot].interface_number)
+            .filter(|&iface| iface >= 0)
+            .min();
+        let eligible: Vec<usize> = slots
+            .into_iter()
+            .filter(|&slot| min_iface.is_none_or(|min| deduped[slot].interface_number == min))
+            .collect();
+
+        if serial_key.is_empty() {
+            for slot in eligible {
+                keep[slot] = true;
+            }
+        } else if let Some(winner) = eligible.into_iter().min_by(|&a, &b| {
+            deduped[a]
+                .path
+                .cmp(&deduped[b].path)
+                .then_with(|| a.cmp(&b))
+        }) {
+            keep[winner] = true;
+        }
+    }
+
+    let mut filtered = Vec::with_capacity(deduped.len());
+    for (mut device, is_kept) in deduped.into_iter().zip(keep) {
+        if is_kept {
+            device.index = filtered.len();
+            filtered.push(device);
+        }
+    }
+    filtered
+}
+
 /// Enumerates connected SlimeNRF USB HID receivers (VID:PID `1209:7690`).
 pub fn enumerate_slime_hid() -> Result<Vec<HidDeviceInfo>, HidError> {
     let api =
         HidApi::new().map_err(|err| HidError(format!("failed to initialize HIDAPI: {err}")))?;
-    let mut devices = Vec::new();
+    let mut candidates = Vec::new();
     for info in api.device_list() {
         if info.vendor_id() != SLIME_VID || info.product_id() != SLIME_PID {
             continue;
         }
         let path = info.path().to_string_lossy().into_owned();
-        if devices
-            .iter()
-            .any(|existing: &HidDeviceInfo| existing.path == path)
-        {
-            continue;
-        }
         let serial = info.serial_number().unwrap_or_default().to_owned();
         let product = info
             .product_string()
             .unwrap_or("SlimeNRF Receiver")
             .to_owned();
-        devices.push(HidDeviceInfo {
-            index: devices.len(),
+        candidates.push(HidDeviceInfo {
+            index: candidates.len(),
             masked_path: mask_hid_path(&path, &serial),
             masked_serial: mask_serial(&serial),
             path,
@@ -147,7 +297,7 @@ pub fn enumerate_slime_hid() -> Result<Vec<HidDeviceInfo>, HidError> {
             serial,
         });
     }
-    Ok(devices)
+    Ok(filter_slime_hid_interfaces(candidates))
 }
 
 /// Selects one receiver matching `selector`, or the sole receiver when none is specified.
@@ -178,21 +328,12 @@ pub fn select_slime_hid<'a>(
             [] => Err(HidError(
                 "no receiver matched the requested serial".to_owned(),
             )),
-            _ => {
-                let standard: Vec<&HidDeviceInfo> = matches
-                    .iter()
-                    .copied()
-                    .filter(|d| d.usage_page == 0x0001)
-                    .collect();
-                if standard.len() == 1 {
-                    Ok(standard[0])
-                } else {
-                    Err(HidError(format!(
-                        "serial selector matched {} receivers",
-                        matches.len()
-                    )))
-                }
-            }
+            _ => single_main_candidate(&matches).ok_or_else(|| {
+                HidError(format!(
+                    "serial selector matched {} receivers",
+                    matches.len()
+                ))
+            }),
         };
     }
     if let Some(path) = selector.path.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -212,11 +353,9 @@ pub fn select_slime_hid<'a>(
     if devices.len() == 1 {
         return Ok(&devices[0]);
     }
-    // Receiver builds with data-collection expose an extra vendor interface (`usage_page == 0xFF00`).
-    // Prefer the standard Generic Desktop HID interface (`usage_page == 0x0001`) when unambiguous.
-    let standard: Vec<&HidDeviceInfo> = devices.iter().filter(|d| d.usage_page == 0x0001).collect();
-    if standard.len() == 1 {
-        return Ok(standard[0]);
+    let all: Vec<&HidDeviceInfo> = devices.iter().collect();
+    if let Some(only) = single_main_candidate(&all) {
+        return Ok(only);
     }
     Err(HidError(
         "multiple receivers found; select a receiver by index, serial, or path".to_owned(),
@@ -396,5 +535,256 @@ mod tests {
         let json = serde_json::to_string(&devices[1]).expect("json");
         assert!(!json.contains("ABC123"));
         assert!(!json.contains("/dev/hidraw1") || json.contains("maskedPath"));
+    }
+
+    fn fake_hid_device(
+        index: usize,
+        path: &str,
+        serial: &str,
+        interface_number: i32,
+        usage_page: u16,
+    ) -> HidDeviceInfo {
+        HidDeviceInfo {
+            index,
+            masked_path: mask_hid_path(path, serial),
+            masked_serial: mask_serial(serial),
+            path: path.to_owned(),
+            interface_number,
+            usage_page,
+            usage: if usage_page == SLIME_MAIN_USAGE_PAGE {
+                2
+            } else {
+                1
+            },
+            product: "SlimeNRF Receiver".to_owned(),
+            serial: serial.to_owned(),
+        }
+    }
+
+    #[test]
+    fn filters_single_receiver_with_main_data_collect_and_console_interfaces() {
+        let candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-A", 2, 0xFF01),
+            fake_hid_device(1, "/dev/hidraw1", "RCV-A", 1, 0xFF00),
+            fake_hid_device(2, "/dev/hidraw2", "RCV-A", 0, 0x0001),
+        ];
+
+        let filtered = filter_slime_hid_interfaces(candidates);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].index, 0);
+        assert_eq!(filtered[0].path, "/dev/hidraw2");
+        assert_eq!(filtered[0].interface_number, 0);
+        assert_eq!(filtered[0].usage_page, 0x0001);
+
+        let selected = select_slime_hid(&filtered, &HidSelector::default()).expect("sole main");
+        assert_eq!(selected.path, "/dev/hidraw2");
+    }
+
+    #[test]
+    fn filters_multiple_receivers_with_vendor_siblings_and_preserves_selection() {
+        let candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-A", 2, 0xFF01),
+            fake_hid_device(1, "/dev/hidraw1", "RCV-A", 0, 0x0001),
+            fake_hid_device(2, "/dev/hidraw2", "RCV-A", 1, 0xFF00),
+            fake_hid_device(3, "/dev/hidraw3", "RCV-B", 1, 0xFF00),
+            fake_hid_device(4, "/dev/hidraw4", "RCV-B", 2, 0xFF01),
+            fake_hid_device(5, "/dev/hidraw5", "RCV-B", 0, 0x0001),
+        ];
+
+        let filtered = filter_slime_hid_interfaces(candidates);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(
+            (
+                filtered[0].index,
+                filtered[0].serial.as_str(),
+                filtered[0].path.as_str()
+            ),
+            (0, "RCV-A", "/dev/hidraw1")
+        );
+        assert_eq!(
+            (
+                filtered[1].index,
+                filtered[1].serial.as_str(),
+                filtered[1].path.as_str()
+            ),
+            (1, "RCV-B", "/dev/hidraw5")
+        );
+
+        assert!(select_slime_hid(&filtered, &HidSelector::default()).is_err());
+
+        let by_index = select_slime_hid(
+            &filtered,
+            &HidSelector {
+                device_index: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("select second receiver by index");
+        assert_eq!(by_index.path, "/dev/hidraw5");
+
+        let by_serial = select_slime_hid(
+            &filtered,
+            &HidSelector {
+                serial: Some("rcv-b".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("select second receiver by serial");
+        assert_eq!(by_serial.path, "/dev/hidraw5");
+    }
+
+    #[test]
+    fn drops_zero_usage_page_sibling_when_same_serial_has_main_interface() {
+        let candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-A", 1, 0x0000),
+            fake_hid_device(1, "/dev/hidraw0", "RCV-A", 1, 0xFF00),
+            fake_hid_device(2, "/dev/hidraw1", "RCV-A", 2, 0x0000),
+            fake_hid_device(3, "/dev/hidraw2", "rcv-a", 0, 0x0000),
+            fake_hid_device(4, "/dev/hidraw2", "RCV-A", 0, 0x0001),
+            fake_hid_device(5, "/dev/hidraw3", "RCV-A", 2, 0xFF01),
+        ];
+
+        let filtered = filter_slime_hid_interfaces(candidates);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].index, 0);
+        assert_eq!(filtered[0].path, "/dev/hidraw2");
+        assert_eq!(filtered[0].usage_page, 0x0001);
+    }
+
+    #[test]
+    fn falls_back_to_lowest_interface_number_when_all_usage_pages_are_zero() {
+        let single_candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "ZERO-A", 2, 0x0000),
+            fake_hid_device(1, "/dev/hidraw1", "ZERO-A", 0, 0x0000),
+            fake_hid_device(2, "/dev/hidraw2", "ZERO-A", 1, 0x0000),
+        ];
+        let single = filter_slime_hid_interfaces(single_candidates);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].index, 0);
+        assert_eq!(single[0].path, "/dev/hidraw1");
+        assert_eq!(single[0].interface_number, 0);
+
+        let multi_candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "ZERO-A", 1, 0x0000),
+            fake_hid_device(1, "/dev/hidraw1", "ZERO-A", 0, 0x0000),
+            fake_hid_device(2, "/dev/hidraw2", "ZERO-B", -1, 0x0000),
+            fake_hid_device(3, "/dev/hidraw3", "ZERO-B", 2, 0x0000),
+            fake_hid_device(4, "/dev/hidraw4", "ZERO-B", 0, 0x0000),
+        ];
+        let multi = filter_slime_hid_interfaces(multi_candidates);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(
+            (
+                multi[0].index,
+                multi[0].serial.as_str(),
+                multi[0].path.as_str(),
+                multi[0].interface_number
+            ),
+            (0, "ZERO-A", "/dev/hidraw1", 0)
+        );
+        assert_eq!(
+            (
+                multi[1].index,
+                multi[1].serial.as_str(),
+                multi[1].path.as_str(),
+                multi[1].interface_number
+            ),
+            (1, "ZERO-B", "/dev/hidraw4", 0)
+        );
+
+        let unserialized_candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "", 0, 0x0000),
+            fake_hid_device(1, "/dev/hidraw1", "", 1, 0x0000),
+            fake_hid_device(2, "/dev/hidraw2", "", 0, 0x0000),
+            fake_hid_device(3, "/dev/hidraw3", "", 2, 0x0000),
+        ];
+        let unserialized = filter_slime_hid_interfaces(unserialized_candidates);
+        assert_eq!(unserialized.len(), 2);
+        assert_eq!(unserialized[0].path, "/dev/hidraw0");
+        assert_eq!(unserialized[1].path, "/dev/hidraw2");
+    }
+
+    #[test]
+    fn excludes_vendor_only_interfaces_and_keeps_mixed_receivers_distinct() {
+        let vendor_only = filter_slime_hid_interfaces(vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-V", 1, 0xFF00),
+            fake_hid_device(1, "/dev/hidraw1", "RCV-V", 2, 0xFF01),
+        ]);
+        assert!(vendor_only.is_empty());
+        assert!(select_slime_hid(&vendor_only, &HidSelector::default()).is_err());
+
+        let mixed = filter_slime_hid_interfaces(vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-MAIN", 0, 0x0001),
+            fake_hid_device(1, "/dev/hidraw1", "RCV-MAIN", 2, 0xFF01),
+            fake_hid_device(2, "/dev/hidraw2", "RCV-ZERO", 1, 0x0000),
+            fake_hid_device(3, "/dev/hidraw3", "RCV-ZERO", 0, 0x0000),
+        ]);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].path, "/dev/hidraw0");
+        assert_eq!(mixed[1].path, "/dev/hidraw3");
+        assert!(select_slime_hid(&mixed, &HidSelector::default()).is_err());
+
+        let selected = select_slime_hid(
+            &mixed,
+            &HidSelector {
+                serial: Some("RCV-ZERO".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("select zero-fallback receiver by serial");
+        assert_eq!(selected.path, "/dev/hidraw3");
+    }
+
+    #[test]
+    fn rejects_zero_usage_page_sibling_when_serial_reports_vendor_usage_page() {
+        let console_and_untyped = vec![
+            fake_hid_device(0, "/dev/hidraw0", "RCV-CONSOLE", 2, 0xFF01),
+            fake_hid_device(1, "/dev/hidraw1", "RCV-CONSOLE", 0, 0x0000),
+        ];
+        assert!(select_slime_hid(&console_and_untyped, &HidSelector::default()).is_err());
+        let filtered = filter_slime_hid_interfaces(console_and_untyped);
+        assert!(filtered.is_empty());
+        assert!(select_slime_hid(&filtered, &HidSelector::default()).is_err());
+
+        let data_and_untyped = vec![
+            fake_hid_device(0, "/dev/hidraw0", "rcv-data", 1, 0xFF00),
+            fake_hid_device(1, "/dev/hidraw1", " RCV-DATA ", 0, 0x0000),
+            fake_hid_device(2, "/dev/hidraw2", "RCV-ZERO", 1, 0x0000),
+            fake_hid_device(3, "/dev/hidraw3", "RCV-ZERO", 0, 0x0000),
+        ];
+        let filtered_mixed = filter_slime_hid_interfaces(data_and_untyped);
+        assert_eq!(filtered_mixed.len(), 1);
+        assert_eq!(filtered_mixed[0].index, 0);
+        assert_eq!(filtered_mixed[0].serial, "RCV-ZERO");
+        assert_eq!(filtered_mixed[0].path, "/dev/hidraw3");
+    }
+
+    #[test]
+    fn does_not_poison_unserialized_zero_usage_page_device_from_empty_serial_vendor_path() {
+        let candidates = vec![
+            fake_hid_device(0, "/dev/hidraw0", "", 2, 0xFF01),
+            fake_hid_device(1, "/dev/hidraw1", "", 0, 0x0000),
+        ];
+        let filtered = filter_slime_hid_interfaces(candidates);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].index, 0);
+        assert_eq!(filtered[0].path, "/dev/hidraw1");
+        assert_eq!(filtered[0].usage_page, 0x0000);
+
+        let selected =
+            select_slime_hid(&filtered, &HidSelector::default()).expect("unserialized fallback");
+        assert_eq!(selected.path, "/dev/hidraw1");
+
+        let with_duplicate_vendor_path_and_whitespace = vec![
+            fake_hid_device(0, "/dev/hidraw0", "", 2, 0xFF01),
+            fake_hid_device(1, "/dev/hidraw0", "", 2, 0x0000),
+            fake_hid_device(2, "/dev/hidraw2", "   ", 1, 0xFF00),
+            fake_hid_device(3, "/dev/hidraw1", "", 0, 0x0000),
+        ];
+        let filtered_extra = filter_slime_hid_interfaces(with_duplicate_vendor_path_and_whitespace);
+        assert_eq!(filtered_extra.len(), 1);
+        assert_eq!(filtered_extra[0].index, 0);
+        assert_eq!(filtered_extra[0].path, "/dev/hidraw1");
+        assert_eq!(filtered_extra[0].usage_page, 0x0000);
     }
 }
